@@ -114,8 +114,7 @@ export const createApp = ({ store, now }: AppOptions): App => {
       return apiError(400, { code: "invalid_input", message: "not JSON" });
     }
     const parsed = LogIn.safeParse(json);
-    // The contract counts code points; the limit is 256 UTF-16 code units.
-    if (!parsed.success || parsed.data.password.length > 256) {
+    if (!parsed.success) {
       return apiError(400, {
         code: "invalid_input",
         message: "email and password needed",

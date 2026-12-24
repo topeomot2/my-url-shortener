@@ -20,6 +20,8 @@ const flipOneLetter = fc
 const wrongPassword = fc
   .oneof(
     fc.string({ minLength: 1, maxLength: 256 }),
+    fc.string({ unit: "grapheme", minLength: 1, maxLength: 256 }),
+    fc.string({ unit: "binary", minLength: 1, maxLength: 256 }),
     fc
       .string({ minLength: 1, maxLength: 100 })
       .map((extra) => passwordA + extra),
@@ -28,7 +30,9 @@ const wrongPassword = fc
       .map((length) => passwordA.slice(0, length)),
     flipOneLetter,
   )
-  .filter((password) => password !== passwordA && password.length <= 256);
+  .filter(
+    (password) => password !== passwordA && Array.from(password).length <= 256,
+  );
 
 describe("LOGIN-6: no password but the owner's logs in", () => {
   it("LOGIN-6: refuses every other password", async () => {

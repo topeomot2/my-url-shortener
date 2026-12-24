@@ -137,7 +137,11 @@ describe("LOGIN-2: a login lasts seven days from log in", () => {
     at(t0 + 604_799_999);
     expect(await showsLinks(await openOwnerPage(app, value))).toBe(true);
     at(t0 + week);
-    expect(await showsLoginPage(await openOwnerPage(app, value))).toBe(true);
+    const expired = await openOwnerPage(app, value);
+    expect(expired.status).toBe(200);
+    expect(expired.headers.get("content-type")).toContain("text/html");
+    expect(expired.headers.get("cache-control")).toBe("no-store");
+    expect(await showsLoginPage(expired)).toBe(true);
   });
 
   it("LOGIN-2: using the page does not extend the login", async () => {
@@ -197,6 +201,7 @@ describe("LOGIN-3: refuses every wrong login the same way", () => {
     ["trailing space", ownerA, "owner@example.com", `${passwordA} `],
     ["256 x", ownerA, "owner@example.com", "x".repeat(256)],
     ["128 emoji", ownerA, "owner@example.com", "😀".repeat(128)],
+    ["256 emoji", ownerA, "owner@example.com", "😀".repeat(256)],
     ["both wrong", ownerA, "someone@example.com", "wrong"],
     ["old password after reset", ownerB, "owner@example.com", passwordA],
     ["no owner stored", undefined, "owner@example.com", passwordA],
@@ -234,12 +239,13 @@ describe("LOGIN-4: refuses a malformed login", () => {
       JSON.stringify({ email: "owner@example.com", password: "x".repeat(257) }),
     ],
     [
-      "128 emoji and x",
+      "257 emoji",
       JSON.stringify({
         email: "owner@example.com",
-        password: `${"😀".repeat(128)}x`,
+        password: "😀".repeat(257),
       }),
     ],
+    ["numeric password", '{"email":"owner@example.com","password":12345678}'],
   ];
 
   it.each(bodies)("LOGIN-4: %s", async (_name, body) => {
@@ -252,6 +258,7 @@ describe("LOGIN-4: refuses a malformed login", () => {
 
     expect(response.status).toBe(400);
     expect(ApiError.parse(await response.json()).code).toBe("invalid_input");
+    expect(response.headers.get("cache-control")).toBe("no-store");
     expect(response.headers.getSetCookie()).toStrictEqual([]);
   });
 });
@@ -281,68 +288,100 @@ describe("LOGIN-7: refuses a login from another site", () => {
     expect(putSession).not.toHaveBeenCalled();
   });
 
-  it("LOGIN-7: does not read the body of a refused login", async () => {
-    const app = createApp({
-      store: createMemoryOwnerStore(ownerA),
-      now: () => t0,
-    });
-    let pulled = false;
-    const body = new ReadableStream<Uint8Array>(
-      {
-        pull() {
-          pulled = true;
-        },
-      },
-      { highWaterMark: 0 },
-    );
-
-    const response = await app(
-      new Request("http://localhost/_/api/login", {
-        method: "POST",
-        headers: { "sec-fetch-site": "cross-site" },
-        body,
-        duplex: "half",
-      }),
-    );
-
-    expect(response.status).toBe(403);
-    expect(pulled).toBe(false);
-  });
-
-  it("LOGIN-7: answers over HTTP while the body is still pending", async () => {
-    const app = createApp({
-      store: createMemoryOwnerStore(ownerA),
-      now: () => t0,
-    });
-    const server = createServer(nodeListener(app));
-    await new Promise<void>((resolve) => server.listen(0, resolve));
-    const { port } = server.address() as AddressInfo;
-    try {
-      const status = await new Promise<number>((resolve, reject) => {
-        const request = httpRequest(
-          {
-            port,
-            method: "POST",
-            path: "/_/api/login",
-            headers: {
-              "sec-fetch-site": "cross-site",
-              "content-length": "100",
-            },
+  it.each(headers)(
+    "LOGIN-7: does not read the body of a refused login: %s",
+    async (_name, requestHeaders) => {
+      const app = createApp({
+        store: createMemoryOwnerStore(ownerA),
+        now: () => t0,
+      });
+      let pulls = 0;
+      let sent = false;
+      const body = new ReadableStream<Uint8Array>(
+        {
+          pull(controller) {
+            pulls += 1;
+            if (sent) {
+              controller.close();
+              return;
+            }
+            sent = true;
+            controller.enqueue(
+              new TextEncoder().encode(
+                JSON.stringify({
+                  email: "owner@example.com",
+                  password: passwordA,
+                }),
+              ),
+            );
           },
-          (res) => {
-            res.resume();
-            resolve(res.statusCode ?? 0);
+        },
+        { highWaterMark: 0 },
+      );
+
+      const response = await app(
+        new Request("http://localhost/_/api/login", {
+          method: "POST",
+          headers: requestHeaders,
+          body,
+          duplex: "half",
+        }),
+      );
+
+      expect(response.status).toBe(403);
+      expect(response.headers.get("cache-control")).toBe("no-store");
+      expect(pulls).toBe(0);
+    },
+  );
+
+  it.each(headers)(
+    "LOGIN-7: answers over HTTP while the body is still pending: %s",
+    async (_name, requestHeaders) => {
+      const app = createApp({
+        store: createMemoryOwnerStore(ownerA),
+        now: () => t0,
+      });
+      const server = createServer(nodeListener(app));
+      await new Promise<void>((resolve) => server.listen(0, resolve));
+      const { port } = server.address() as AddressInfo;
+      let pending: ReturnType<typeof httpRequest> | undefined;
+      try {
+        const result = await new Promise<{ status: number; cache: unknown }>(
+          (resolve, reject) => {
+            const timer = setTimeout(() => {
+              reject(new Error("no answer while the body was pending"));
+            }, 2000);
+            pending = httpRequest(
+              {
+                port,
+                method: "POST",
+                path: "/_/api/login",
+                headers: { ...requestHeaders, "content-length": "100" },
+              },
+              (res) => {
+                clearTimeout(timer);
+                res.resume();
+                resolve({
+                  status: res.statusCode ?? 0,
+                  cache: res.headers["cache-control"],
+                });
+              },
+            );
+            pending.on("error", (error) => {
+              clearTimeout(timer);
+              reject(error);
+            });
+            pending.write("{"); // the rest never arrives
           },
         );
-        request.on("error", reject);
-        request.write("{"); // the rest never arrives
-      });
-      expect(status).toBe(403);
-    } finally {
-      server.closeAllConnections();
-      server.close();
-    }
-  });
+        expect(result).toStrictEqual({ status: 403, cache: "no-store" });
+      } finally {
+        pending?.destroy();
+        server.closeAllConnections();
+        server.close();
+      }
+    },
+  );
 });
 
 describe("LOGIN-8: fails safely when the store fails", () => {
@@ -399,6 +438,7 @@ describe("LOGIN-8: fails safely when the store fails", () => {
 
     expect(response.status).toBe(503);
     expect(response.headers.get("content-type")).toContain("text/plain");
+    expect(response.headers.get("cache-control")).toBe("no-store");
     expect(await response.text()).toBe("Try again in a moment");
     expect(response.headers.getSetCookie()).toStrictEqual([]);
     expect(log).toHaveBeenCalledOnce();
