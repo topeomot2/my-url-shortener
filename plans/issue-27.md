@@ -71,9 +71,9 @@ Kills: the login page lacks `Cache-Control: no-store`, so a cached form survives
 
 ### LOGIN-3: Refuses every wrong login the same way (module)
 
-Owner A stored: `someone@example.com` with A's password; A's email with `TR0UB4DOR&3-CORRECT-HORSE`; with `Tr0ub4dor&3-correct-horse ` (trailing space); with `"x".repeat(256)`; with `"😀".repeat(128)` (256 UTF-16 code units, 512 UTF-8 bytes); `someone@example.com` with `wrong`. Owner B stored: A's email and A's password. Empty store: A's email and A's password. Each → status 401, body text identical in every case and `ApiError.parse`s to `{ code: "wrong_login", message: "wrong email or password" }`, `Cache-Control: no-store`, no `Set-Cookie`.
+Owner A stored: `someone@example.com` with A's password; A's email with `TR0UB4DOR&3-CORRECT-HORSE`; with `Tr0ub4dor&3-correct-horse ` (trailing space); with `"x".repeat(256)`; with `"😀".repeat(256)` (256 code points, 512 UTF-16 code units, 1 024 UTF-8 bytes); `someone@example.com` with `wrong`. Owner B stored: A's email and A's password. Empty store: A's email and A's password. Each → status 401, body text identical in every case and `ApiError.parse`s to `{ code: "wrong_login", message: "wrong email or password" }`, `Cache-Control: no-store`, no `Set-Cookie`.
 
-Kills: a 256-byte (UTF-8) limit applied before `LogIn`, so 128 `😀` answers 400.
+Kills: a length limit in UTF-16 code units (`password.length > 256`) or UTF-8 bytes added on top of `LogIn`, so 256 `😀` answers 400 although the issue's contract (`z.string().max(256)`, counted in code points by the pinned Zod 4.6.7) accepts it.
 Kills: the password is lowercased or trimmed like the email.
 Kills: an empty store throws (500) instead of answering `wrong_login`.
 Kills: comparing hashes of different lengths throws (`timingSafeEqual` on unequal buffers) instead of refusing.
@@ -82,12 +82,13 @@ Kills: the hash is checked against a fixed or first-seen owner instead of the st
 
 ### LOGIN-4: Refuses a malformed login (module)
 
-`POST /_/api/login` with `not json`, `{}`, `{"email":"owner@example.com"}`, `{"email":"owner","password":"x"}`, `{"email":"owner@example.com","password":""}`, a password of 257 `x`, and a password of 128 `😀` plus one `x` (257 UTF-16 code units) → 400, `ApiError.parse` gives `code: "invalid_input"`, `Cache-Control: no-store`, no `Set-Cookie`.
+`POST /_/api/login` with `not json`, `{}`, `{"email":"owner@example.com"}`, `{"email":"owner","password":"x"}`, `{"email":"owner@example.com","password":""}`, a password of 257 `x`, a password of 257 `😀`, and `{"email":"owner@example.com","password":12345678}` (a JSON number) → 400, `ApiError.parse` gives `code: "invalid_input"`, `Cache-Control: no-store`, no `Set-Cookie`.
 
 Kills: malformed JSON throws (500).
 Kills: the body is parsed without `LogIn`, so an empty or 257-character password reaches the hash and answers 401.
 Kills: a missing field answers `wrong_login` instead of `invalid_input`.
-Kills: the length is counted in code points (128 `😀` + `x` = 129) so the 257-unit password answers 401.
+Kills: the password is cut to 256 characters (`slice`) instead of refused, so 257 `😀` answers 401.
+Kills: the body is read loosely (`String(body.password)` or `z.coerce.string()`), so the numeric password is hashed and answers 401.
 Kills: the 400 comes from its own error helper (malformed JSON or a failed `LogIn` parse) that drops `Cache-Control: no-store`.
 
 ### LOGIN-5: Keeps the owner and logins in DynamoDB (integration)
@@ -116,26 +117,29 @@ Owner A stored, A's email and password, `Sec-Fetch-Site` set to `cross-site`, `s
 
 The check comes before the body is read (spec safeguard), proved on both paths:
 
-- Handler: a `cross-site` request whose body is a `ReadableStream` with `highWaterMark: 0` that, on `pull`, records the pull, enqueues a finite valid login body (A's email and password) and closes. The answer is 403 and no pull was recorded. Because the stream is finite, a handler that awaits the body first still resolves and fails on the pull assertion (or on a 204), instead of hanging.
-- Over HTTP (`node-listener.ts`): a real `node:http` server on port 0 wrapping `nodeListener(createApp(...))`; a client sends `POST /_/api/login` with `Sec-Fetch-Site: cross-site`, `Content-Length: 100`, and writes only `{`. The test races the response against its own 2 000 ms timer, well under Vitest's timeout; the timer path fails the test with `no answer while the body was pending` (the adapter waited for the body). The answer is 403. On every exit (answer, timer, error) a `finally` clears the timer, destroys the client request, and closes the server after `closeAllConnections()`. The implementer confirms once, by temporarily buffering the body in the adapter before calling the app, that the test fails with that message and the run then exits cleanly; that check is not committed.
+- Handler, for each of the four header cases (`cross-site`, `same-site`, `none`, missing): a request whose body is a `ReadableStream` with `highWaterMark: 0` that, on `pull`, records the pull, enqueues a finite valid login body (A's email and password) and closes. Each answer is 403 with `Cache-Control: no-store` and no pull was recorded. Because the stream is finite, a handler that awaits the body first still resolves and fails on the pull assertion (or on a 204), instead of hanging.
+- Over HTTP (`node-listener.ts`): a real `node:http` server on port 0 wrapping `nodeListener(createApp(...))`; a client sends `POST /_/api/login` with `Sec-Fetch-Site: cross-site`, `Content-Length: 100`, and writes only `{`. The test races the response against its own 2 000 ms timer, well under Vitest's timeout; the timer path fails the test with `no answer while the body was pending` (the adapter waited for the body). The answer is 403 with `Cache-Control: no-store` as received by the client. On every exit (answer, timer, error) a `finally` clears the timer, destroys the client request, and closes the server after `closeAllConnections()`. The implementer confirms once, by temporarily buffering the body in the adapter before calling the app, that the test fails with that message and the run then exits cleanly; that check is not committed.
 
 Kills: only a present `cross-site` value is refused, so a missing header logs in.
 Kills: `same-site` accepted (a sibling subdomain's page).
 Kills: the check runs after the session is stored, so a 403 still leaves a login.
 Kills: `Origin` compared with `Host` instead, which accepts a missing header.
 Kills: the handler awaits `request.json()` before checking `Sec-Fetch-Site` (the pull is recorded).
+Kills: the handler refuses `cross-site` before reading the body but reads it first for `same-site`, `none` or a missing header (e.g. checks `=== "cross-site"` early and the rest after parsing).
+Kills: the node adapter writes the 403 status and body but drops `Cache-Control` when copying headers.
 Kills: the node adapter buffers the whole body before calling the app, so a client that never finishes its body gets no 403 (the test fails on its own timer, not by hanging).
 Kills: the 403 comes from its own error helper that drops `Cache-Control: no-store`.
 
 ### LOGIN-8: Fails safely when the store fails (module)
 
-A store (the memory fake with one method replaced) whose one method rejects with an `Error` whose `name` is `StoreDown` and whose message holds `SECRET-MARKER`, with `console.error` spied: `getOwner` rejecting, on a login with A's details and on one with `someone@example.com`; `putSession` rejecting, on a login with A's details; `getSession` rejecting, on `GET /_/` with `Cookie: session=abc`. Each → 503, `content-type` `text/plain`, body exactly `Try again in a moment`, `Cache-Control: no-store` on the three login POST answers (every login answer carries it), no `Set-Cookie`, no "Your links"; the two `getOwner` answers have identical status and body. `console.error` was called once per request; its arguments joined as text hold the operation name (`getOwner`, `putSession`, `getSession`) and `StoreDown`, and none of `SECRET-MARKER`, `owner@example.com`, `someone@example.com`, A's password, or `abc`.
+A store (the memory fake with one method replaced) whose one method rejects with an `Error` whose `name` is `StoreDown` and whose message holds `SECRET-MARKER`, with `console.error` spied: `getOwner` rejecting, on a login with A's details and on one with `someone@example.com`; `putSession` rejecting, on a login with A's details; `getSession` rejecting, on `GET /_/` with `Cookie: session=abc`. Each → 503, `content-type` `text/plain`, body exactly `Try again in a moment`, `Cache-Control: no-store` on the three login POST answers (every login answer carries it), no `Set-Cookie`, no "Your links"; the two `getOwner` answers have identical status and body. `console.error` was called once per request, and its complete argument list equals exactly `["store failed", { operation: "<getOwner | putSession | getSession>", error: "StoreDown" }]` (deep, strict equality on the whole call: no extra arguments, no extra keys). In addition, the call serialised with `JSON.stringify` holds none of `SECRET-MARKER`, `owner@example.com`, `someone@example.com`, A's password, or `abc`.
 
 Kills: `putSession` not awaited (fire and forget), so a failed write still answers 204 with a cookie.
 Kills: a `getSession` failure treated as logged in, or as a 500 that leaks the stack.
 Kills: a `getOwner` failure answered `wrong_login` for one email and 503 for the other.
 Kills: the handler rejects, so `local.ts` leaves the request hanging.
 Kills: the raw error (message holding `SECRET-MARKER`) or the request body is logged.
+Kills: the operation and error name are logged as strings and a metadata object (the request body, email or cookie) is appended as a further argument or key — text joining would show it as `[object Object]`, the exact-call assertion does not.
 Kills: the 503 comes from a separate store-failure helper that drops `Cache-Control: no-store`.
 
 ## Safeguards
@@ -245,7 +249,7 @@ Both are re-exported from `packages/contracts/src/index.ts`, with contract tests
 - **Files:** create `apps/shortener/src/node-listener.ts`; modify `apps/shortener/src/app.ts`, `apps/shortener/src/login-page.ts`, `apps/shortener/src/local.ts`; test `apps/shortener/src/app.test.ts`, `apps/shortener/src/app.property.test.ts`, `tests/e2e/src/log-in.spec.ts`.
 - **Requirements:** OWNER-2, LOGIN-3, LOGIN-4, LOGIN-6, LOGIN-7.
 - **Interfaces:** Consumes `createApp`, `createMemoryOwnerStore`, `putOwner`. Produces `nodeListener(app: App): (incoming: IncomingMessage, outgoing: ServerResponse) => void`.
-- **Proves:** OWNER-2, LOGIN-3, LOGIN-4, LOGIN-6 and LOGIN-7 as written above. LOGIN-6 generators come from the spec's description (the four families), not from `LogIn`.
+- **Proves:** OWNER-2, LOGIN-3, LOGIN-4, LOGIN-6 and LOGIN-7 as written above; the password limit is `LogIn`'s own (no extra length check in `app.ts`). LOGIN-6 generators come from the spec's description (the four families), not from `LogIn`.
 - **Kills:** the OWNER-2, LOGIN-3, LOGIN-4, LOGIN-6 and LOGIN-7 lines.
 - **Approach:** with no owner or a wrong email, compare against a fixed dummy salt and hash so both paths do the same work (safeguard).
 
@@ -256,7 +260,7 @@ Both are re-exported from `packages/contracts/src/index.ts`, with contract tests
 - **Interfaces:** Consumes `createApp`, `createMemoryOwnerStore`.
 - **Proves:** LOGIN-8 as written above. The login script shows `Try again in a moment` in the alert for any answer that is not 204 and not an `ApiError` (review only; no E2E injects a store failure).
 - **Kills:** the LOGIN-8 lines.
-- **Approach:** one `try`/`catch` per store call that logs `console.error("store failed", { operation, error: error.name })` and returns the 503; no app-level timer (the SDK's own timeouts reject like any other failure).
+- **Approach:** one `try`/`catch` per store call that logs `console.error("store failed", { operation, error: error.name })` (the spec's exact shape) and returns the 503; no app-level timer (the SDK's own timeouts reject like any other failure).
 
 ## Review Focus
 
@@ -286,7 +290,19 @@ Both are re-exported from `packages/contracts/src/index.ts`, with contract tests
 16. `how` — Explicit endpoint means fixed region `us-east-1` and `local`/`local` credentials; reads strongly consistent (answers critic findings 1 and 2). — Integration CI sets no AWS variables. — If wrong, only client setup changes.
 17. `how` — Answers the review send-back (three test blockers): LOGIN-4, LOGIN-7 and LOGIN-8 Proves lines now assert `Cache-Control: no-store` on every login 400, 403 and 503 (the spec already requires it on every login answer); LOGIN-7's pre-body check is proved with a finite stream that the handler must not pull, and over HTTP with a test-owned deadline and cleanup on every exit. `node-listener.ts` and the test helpers join the file map. No spec or contract text changes. — The spec's rule and safeguard already bind this behaviour; only the tests were too weak. — If wrong, a later review asks for a separate requirement ID for the pre-body check.
 
+18. `what` — Answers the second critique. The password limit is the issue contract's `z.string().min(1).max(256)` as the pinned Zod counts it (code points): 256 `😀` → 401, 257 `😀` → 400. The earlier UTF-16 rule in LOGIN-3 and LOGIN-4 contradicted the issue's contract and is removed; LOGIN-4 adds a numeric password, LOGIN-7 adds no-store and no body read for every refusal, LOGIN-8 pins the exact log call. Approved spec text for LOGIN-3, LOGIN-4, LOGIN-7, LOGIN-8 and the error-mode log line changed under the same IDs; it needs the owner's re-approval. — The issue's contract binds over the plan's earlier reading. — If wrong (the owner wants a UTF-16 limit), the contract itself must change, which only the owner can do.
+
 ## Critic
+
+Second critique (after the review send-back):
+
+1. LOGIN-4 emoji case contradicts Zod's code-point count — **fixed**: verified on the pinned Zod 4.6.7 (`max(256)` accepts 256 `😀` and 128 `😀` + `x`, refuses 257 `😀`). LOGIN-3 now has 256 `😀` → 401, LOGIN-4 257 `😀` → 400; the UTF-16 rule is gone from the spec and plan, and a Kills line names the extra `.length > 256` check (Ruling 18).
+2. Numeric password not tested — **fixed**: LOGIN-4 adds `{"email":"owner@example.com","password":12345678}` → 400, with a Kills line for coercion.
+3. Pre-body proof only for `cross-site` — **fixed**: the finite pull-recording proof runs for all four header cases; one HTTP case stays for the adapter; a Kills line for the early `=== "cross-site"` check.
+4. HTTP proof misses `no-store` — **fixed**: the HTTP 403 must carry `Cache-Control: no-store` as the client receives it; a Kills line for the adapter dropping headers.
+5. Log check by joined text — **fixed**: the whole `console.error` call must equal `["store failed", { operation, error: "StoreDown" }]` exactly; the spec pins that shape; a Kills line for an appended metadata object.
+
+First critique:
 
 1. Eventually consistent reads — **fixed**: `ConsistentRead: true` in Task 1 and the module spec; a safeguard, since DynamoDB local is always consistent; OWNER-1 and OWNER-2 already check immediate navigation and a replaced owner in the running app.
 2. No region or credentials for the integration job — **fixed**: fixed region and dummy credentials whenever `endpoint` is set; LOGIN-5 deletes the `AWS_*` variables first, with a Kills line.
@@ -296,5 +312,5 @@ Both are re-exported from `packages/contracts/src/index.ts`, with contract tests
 6. OWNER-2 alert could be stale — **fixed**: each case loads `/_/` afresh, checks the alert is empty, waits for its own POST response; same running app across the owner replacement.
 7. LOGIN-5 never checks the table layout — **fixed**: a raw `QueryCommand` on `pk = "owner"` must return exactly the owner and both logins at their specified keys.
 8. LOGIN-2 checks one login time — **fixed**: two logins a day apart; each refused exactly at its own deadline.
-9. Byte-limit on passwords — **fixed**: 128 `😀` → 401 (LOGIN-3), 128 `😀` + `x` → 400 (LOGIN-4).
+9. Byte-limit on passwords — **fixed**, later corrected by the second critique (finding 1): 256 `😀` → 401 (LOGIN-3), 257 `😀` → 400 (LOGIN-4).
 10. Cache behaviour of `/_/` — **fixed**: `Cache-Control: no-store` pinned in LOGIN-1, LOGIN-2 and LOGIN-3.

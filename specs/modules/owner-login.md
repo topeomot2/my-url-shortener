@@ -63,9 +63,10 @@ requests. The 204 and its cookie come only after the login is stored.
 | `Sec-Fetch-Site` missing or not `same-origin` on the login      | 403, `{ code: "invalid_input", message: <any> }`, no cookie, no login stored     |
 | The store rejects (`getOwner`, `putSession` or `getSession`)    | 503, `text/plain`, body `Try again in a moment`, no cookie, never the links page |
 
-On a store failure the app logs one line with `console.error`: the
-operation's name and the error's `name`, nothing else (no body, email,
-password, cookie, token hash or error message).
+On a store failure the app logs one line:
+`console.error("store failed", { operation, error })`, where `operation`
+is the method's name and `error` the error's `name`, nothing else (no
+body, email, password, cookie, token hash or error message).
 
 ### The table
 
@@ -136,8 +137,8 @@ expiresAt: t0 + 604_800_000 }`; `GET /_/` shows the links page. Two
 
 - **Input:** owner A stored: `someone@example.com` with A's password; A's
   email with `TR0UB4DOR&3-CORRECT-HORSE`, with `Tr0ub4dor&3-correct-horse `
-  (a trailing space), with 256 `x`, and with 128 `😀` (256 UTF-16 code
-  units, 512 UTF-8 bytes); both wrong. Owner B stored: A's
+  (a trailing space), with 256 `x`, and with 256 `😀` (256 code points,
+  512 UTF-16 code units: `LogIn` counts code points); both wrong. Owner B stored: A's
   password. No owner stored: A's email and password.
 - **Expected:** each answers 401, body `{ code: "wrong_login", message:
 "wrong email or password" }` byte for byte, `Cache-Control: no-store`, and
@@ -147,10 +148,11 @@ expiresAt: t0 + 604_800_000 }`; `GET /_/` shows the links page. Two
 
 - **Input:** `POST /_/api/login` with `not json`, `{}`,
   `{"email":"owner@example.com"}`, `{"email":"owner","password":"x"}`, an
-  empty password, a password of 257 `x`, a password of 128 `😀` and one
-  `x` (257 UTF-16 code units).
-- **Expected:** 400, an `ApiError` with `code: "invalid_input"`, and no
-  `Set-Cookie`.
+  empty password, a password of 257 `x`, a password of 257 `😀`, and
+  `{"email":"owner@example.com","password":12345678}` (a number, not a
+  string).
+- **Expected:** 400, an `ApiError` with `code: "invalid_input"`,
+  `Cache-Control: no-store`, and no `Set-Cookie`.
 
 ### LOGIN-5: Keeps the owner and logins in DynamoDB
 
@@ -171,7 +173,8 @@ expiresAt: t0 + 604_800_000 }`; `GET /_/` shows the links page. Two
 - **Input:** owner A stored; A's email and password with
   `Sec-Fetch-Site` set to `cross-site`, `same-site`, `none`, or missing.
 - **Expected:** each answers 403, an `ApiError` with
-  `code: "invalid_input"`, no `Set-Cookie`, and no login stored.
+  `code: "invalid_input"`, `Cache-Control: no-store`, no `Set-Cookie`, no
+  login stored, and none of them reads the request body.
 
 ### LOGIN-8: Fails safely when the store fails
 
@@ -182,9 +185,12 @@ expiresAt: t0 + 604_800_000 }`; `GET /_/` shows the links page. Two
   `getSession` on `GET /_/` with a cookie.
 - **Expected:** each answers 503, `text/plain`, body
   `Try again in a moment`, no `Set-Cookie`, never "Your links"; the two
-  `getOwner` answers are identical. `console.error` was called once per
-  request, with text holding the operation's name and `StoreDown`, and
-  none of the marker, the email, the password or the cookie value.
+  `getOwner` answers are identical; the login answers carry
+  `Cache-Control: no-store`. `console.error` was called once per request,
+  with exactly two arguments, `"store failed"` and
+  `{ operation: <the method's name>, error: "StoreDown" }`, and nothing
+  else, so none of the marker, the email, the password or the cookie
+  value.
 
 ## Invariants
 
