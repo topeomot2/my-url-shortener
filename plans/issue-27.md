@@ -82,12 +82,13 @@ Kills: the hash is checked against a fixed or first-seen owner instead of the st
 
 ### LOGIN-4: Refuses a malformed login (module)
 
-`POST /_/api/login` with `not json`, `{}`, `{"email":"owner@example.com"}`, `{"email":"owner","password":"x"}`, `{"email":"owner@example.com","password":""}`, a password of 257 `x`, and a password of 128 `😀` plus one `x` (257 UTF-16 code units) → 400, `ApiError.parse` gives `code: "invalid_input"`, no `Set-Cookie`.
+`POST /_/api/login` with `not json`, `{}`, `{"email":"owner@example.com"}`, `{"email":"owner","password":"x"}`, `{"email":"owner@example.com","password":""}`, a password of 257 `x`, and a password of 128 `😀` plus one `x` (257 UTF-16 code units) → 400, `ApiError.parse` gives `code: "invalid_input"`, `Cache-Control: no-store`, no `Set-Cookie`.
 
 Kills: malformed JSON throws (500).
 Kills: the body is parsed without `LogIn`, so an empty or 257-character password reaches the hash and answers 401.
 Kills: a missing field answers `wrong_login` instead of `invalid_input`.
 Kills: the length is counted in code points (128 `😀` + `x` = 129) so the 257-unit password answers 401.
+Kills: the 400 comes from its own error helper (malformed JSON or a failed `LogIn` parse) that drops `Cache-Control: no-store`.
 
 ### LOGIN-5: Keeps the owner and logins in DynamoDB (integration)
 
@@ -111,22 +112,31 @@ Kills: a case-insensitive compare.
 
 ### LOGIN-7: Refuses a login from another site (module)
 
-Owner A stored, A's email and password, `Sec-Fetch-Site` set to `cross-site`, `same-site`, `none`, or no such header → each 403, `ApiError.parse` gives `code: "invalid_input"`, no `Set-Cookie`, and the store holds no login afterwards (a spy on `putSession` was never called).
+Owner A stored, A's email and password, `Sec-Fetch-Site` set to `cross-site`, `same-site`, `none`, or no such header → each 403, `ApiError.parse` gives `code: "invalid_input"`, `Cache-Control: no-store`, no `Set-Cookie`, and the store holds no login afterwards (a spy on `putSession` was never called).
+
+The check comes before the body is read (spec safeguard), proved on both paths:
+
+- Handler: a `cross-site` request whose body is a `ReadableStream` with `highWaterMark: 0` that, on `pull`, records the pull, enqueues a finite valid login body (A's email and password) and closes. The answer is 403 and no pull was recorded. Because the stream is finite, a handler that awaits the body first still resolves and fails on the pull assertion (or on a 204), instead of hanging.
+- Over HTTP (`node-listener.ts`): a real `node:http` server on port 0 wrapping `nodeListener(createApp(...))`; a client sends `POST /_/api/login` with `Sec-Fetch-Site: cross-site`, `Content-Length: 100`, and writes only `{`. The test races the response against its own 2 000 ms timer, well under Vitest's timeout; the timer path fails the test with `no answer while the body was pending` (the adapter waited for the body). The answer is 403. On every exit (answer, timer, error) a `finally` clears the timer, destroys the client request, and closes the server after `closeAllConnections()`. The implementer confirms once, by temporarily buffering the body in the adapter before calling the app, that the test fails with that message and the run then exits cleanly; that check is not committed.
 
 Kills: only a present `cross-site` value is refused, so a missing header logs in.
 Kills: `same-site` accepted (a sibling subdomain's page).
 Kills: the check runs after the session is stored, so a 403 still leaves a login.
 Kills: `Origin` compared with `Host` instead, which accepts a missing header.
+Kills: the handler awaits `request.json()` before checking `Sec-Fetch-Site` (the pull is recorded).
+Kills: the node adapter buffers the whole body before calling the app, so a client that never finishes its body gets no 403 (the test fails on its own timer, not by hanging).
+Kills: the 403 comes from its own error helper that drops `Cache-Control: no-store`.
 
 ### LOGIN-8: Fails safely when the store fails (module)
 
-A store (the memory fake with one method replaced) whose one method rejects with an `Error` whose `name` is `StoreDown` and whose message holds `SECRET-MARKER`, with `console.error` spied: `getOwner` rejecting, on a login with A's details and on one with `someone@example.com`; `putSession` rejecting, on a login with A's details; `getSession` rejecting, on `GET /_/` with `Cookie: session=abc`. Each → 503, `content-type` `text/plain`, body exactly `Try again in a moment`, no `Set-Cookie`, no "Your links"; the two `getOwner` answers have identical status and body. `console.error` was called once per request; its arguments joined as text hold the operation name (`getOwner`, `putSession`, `getSession`) and `StoreDown`, and none of `SECRET-MARKER`, `owner@example.com`, `someone@example.com`, A's password, or `abc`.
+A store (the memory fake with one method replaced) whose one method rejects with an `Error` whose `name` is `StoreDown` and whose message holds `SECRET-MARKER`, with `console.error` spied: `getOwner` rejecting, on a login with A's details and on one with `someone@example.com`; `putSession` rejecting, on a login with A's details; `getSession` rejecting, on `GET /_/` with `Cookie: session=abc`. Each → 503, `content-type` `text/plain`, body exactly `Try again in a moment`, `Cache-Control: no-store` on the three login POST answers (every login answer carries it), no `Set-Cookie`, no "Your links"; the two `getOwner` answers have identical status and body. `console.error` was called once per request; its arguments joined as text hold the operation name (`getOwner`, `putSession`, `getSession`) and `StoreDown`, and none of `SECRET-MARKER`, `owner@example.com`, `someone@example.com`, A's password, or `abc`.
 
 Kills: `putSession` not awaited (fire and forget), so a failed write still answers 204 with a cookie.
 Kills: a `getSession` failure treated as logged in, or as a 500 that leaks the stack.
 Kills: a `getOwner` failure answered `wrong_login` for one email and 503 for the other.
 Kills: the handler rejects, so `local.ts` leaves the request hanging.
 Kills: the raw error (message holding `SECRET-MARKER`) or the request body is logged.
+Kills: the 503 comes from a separate store-failure helper that drops `Cache-Control: no-store`.
 
 ## Safeguards
 
@@ -184,21 +194,23 @@ Both are re-exported from `packages/contracts/src/index.ts`, with contract tests
 
 ## File map
 
-| File                                                                | Responsibility                                                                                             |
-| ------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
-| `packages/contracts/src/{api-error,owner}.ts` (+ tests, `index.ts`) | the schemas above (landed)                                                                                 |
-| `specs/product/log-in.md`, `specs/modules/owner-login.md`           | the specs (landed)                                                                                         |
-| `apps/shortener/src/owner-store.ts`                                 | `OwnerStore` interface, `createDynamoOwnerStore`, `createOwnerTable` (stubs landed)                        |
-| `apps/shortener/src/owner-store.integration.test.ts`                | LOGIN-5                                                                                                    |
-| `apps/shortener/src/testing/memory-owner-store.ts`                  | in-memory `OwnerStore` fake, parses with the contract schemas                                              |
-| `apps/shortener/src/app.ts`                                         | `createApp`: routes, login, session check (stub landed)                                                    |
-| `apps/shortener/src/login-page.ts`                                  | the login page, links page and login script, as strings                                                    |
-| `apps/shortener/src/app.test.ts`                                    | LOGIN-1 to LOGIN-4, LOGIN-7, LOGIN-8                                                                       |
-| `apps/shortener/src/app.property.test.ts`                           | LOGIN-6                                                                                                    |
-| `apps/shortener/src/local.ts`                                       | adapts `node:http` to `createApp` (500 `text/plain` if it ever rejects), makes the table, wires `Date.now` |
-| `apps/shortener/package.json`, `pnpm-lock.yaml`                     | add `@aws-sdk/client-dynamodb` and `@aws-sdk/lib-dynamodb` (`catalog:`)                                    |
-| `tests/e2e/src/support/owner.ts`                                    | `putOwner(owner: OwnerRecord): Promise<void>`: writes the owner item                                       |
-| `tests/e2e/src/log-in.spec.ts`                                      | OWNER-1, OWNER-2                                                                                           |
+| File                                                                | Responsibility                                                                                                        |
+| ------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
+| `packages/contracts/src/{api-error,owner}.ts` (+ tests, `index.ts`) | the schemas above (landed)                                                                                            |
+| `specs/product/log-in.md`, `specs/modules/owner-login.md`           | the specs (landed)                                                                                                    |
+| `apps/shortener/src/owner-store.ts`                                 | `OwnerStore` interface, `createDynamoOwnerStore`, `createOwnerTable` (stubs landed)                                   |
+| `apps/shortener/src/owner-store.integration.test.ts`                | LOGIN-5                                                                                                               |
+| `apps/shortener/src/testing/memory-owner-store.ts`                  | in-memory `OwnerStore` fake, parses with the contract schemas                                                         |
+| `apps/shortener/src/app.ts`                                         | `createApp`: routes, login, session check (stub landed)                                                               |
+| `apps/shortener/src/login-page.ts`                                  | the login page, links page and login script, as strings                                                               |
+| `apps/shortener/src/app.test.ts`                                    | LOGIN-1 to LOGIN-4, LOGIN-7, LOGIN-8                                                                                  |
+| `apps/shortener/src/app.property.test.ts`                           | LOGIN-6                                                                                                               |
+| `apps/shortener/src/node-listener.ts`                               | `nodeListener(app)`: adapts `node:http` to `createApp`, body passed as a stream (500 `text/plain` if it ever rejects) |
+| `apps/shortener/src/testing/{http,owners}.ts`                       | test helpers: `logIn`, `openOwnerPage`, `cookieValue`, `sha256hex`; owner fixtures A and B                            |
+| `apps/shortener/src/local.ts`                                       | makes the table, wires `Date.now`, serves `nodeListener(createApp(...))`                                              |
+| `apps/shortener/package.json`, `pnpm-lock.yaml`                     | add `@aws-sdk/client-dynamodb` and `@aws-sdk/lib-dynamodb` (`catalog:`)                                               |
+| `tests/e2e/src/support/owner.ts`                                    | `putOwner(owner: OwnerRecord): Promise<void>`: writes the owner item                                                  |
+| `tests/e2e/src/log-in.spec.ts`                                      | OWNER-1, OWNER-2                                                                                                      |
 
 ## Tasks
 
@@ -230,9 +242,9 @@ Both are re-exported from `packages/contracts/src/index.ts`, with contract tests
 
 ### Task 4: Wrong and malformed logins
 
-- **Files:** modify `apps/shortener/src/app.ts`, `apps/shortener/src/login-page.ts`; test `apps/shortener/src/app.test.ts`, `apps/shortener/src/app.property.test.ts`, `tests/e2e/src/log-in.spec.ts`.
+- **Files:** create `apps/shortener/src/node-listener.ts`; modify `apps/shortener/src/app.ts`, `apps/shortener/src/login-page.ts`, `apps/shortener/src/local.ts`; test `apps/shortener/src/app.test.ts`, `apps/shortener/src/app.property.test.ts`, `tests/e2e/src/log-in.spec.ts`.
 - **Requirements:** OWNER-2, LOGIN-3, LOGIN-4, LOGIN-6, LOGIN-7.
-- **Interfaces:** Consumes `createApp`, `createMemoryOwnerStore`, `putOwner`.
+- **Interfaces:** Consumes `createApp`, `createMemoryOwnerStore`, `putOwner`. Produces `nodeListener(app: App): (incoming: IncomingMessage, outgoing: ServerResponse) => void`.
 - **Proves:** OWNER-2, LOGIN-3, LOGIN-4, LOGIN-6 and LOGIN-7 as written above. LOGIN-6 generators come from the spec's description (the four families), not from `LogIn`.
 - **Kills:** the OWNER-2, LOGIN-3, LOGIN-4, LOGIN-6 and LOGIN-7 lines.
 - **Approach:** with no owner or a wrong email, compare against a fixed dummy salt and hash so both paths do the same work (safeguard).
@@ -272,6 +284,7 @@ Both are re-exported from `packages/contracts/src/index.ts`, with contract tests
 14. `what` — Store failures and timeouts answer 503 and are logged with only the operation and the error's `name`; there is no app-level timeout (answers critic findings 4 and 5). — The issue's safeguards keep passwords and cookies out of storage, so out of logs too; Lambda and the SDK bound the time. — If wrong, a later issue adds a timer.
 15. `how` — `Cache-Control: no-store` on `GET /_/` and every login answer (answers critic finding 10). — The same URL serves two pages by cookie. — If wrong, a few headers too many.
 16. `how` — Explicit endpoint means fixed region `us-east-1` and `local`/`local` credentials; reads strongly consistent (answers critic findings 1 and 2). — Integration CI sets no AWS variables. — If wrong, only client setup changes.
+17. `how` — Answers the review send-back (three test blockers): LOGIN-4, LOGIN-7 and LOGIN-8 Proves lines now assert `Cache-Control: no-store` on every login 400, 403 and 503 (the spec already requires it on every login answer); LOGIN-7's pre-body check is proved with a finite stream that the handler must not pull, and over HTTP with a test-owned deadline and cleanup on every exit. `node-listener.ts` and the test helpers join the file map. No spec or contract text changes. — The spec's rule and safeguard already bind this behaviour; only the tests were too weak. — If wrong, a later review asks for a separate requirement ID for the pre-body check.
 
 ## Critic
 
