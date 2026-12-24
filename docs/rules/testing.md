@@ -49,10 +49,12 @@ inner loop.
 
 ## Integration tests
 
-- Start services with `startServices()` from `@tx-factory/services` in
-  `beforeAll`, and `stop()` them in `afterAll`. Never point a test at a
-  shared or long-running database.
-- Use them for adapters at a seam to a service (e.g. the Postgres adapter).
+- Start DynamoDB with `startDynamoDb()` from
+  `apps/shortener/src/testing/dynamodb.ts` in `beforeAll`, and `stop()` it in
+  `afterAll`. (`startServices()` from `@tx-factory/services` only starts
+  Postgres and Mailpit, which this project does not use.) Never point a test at
+  a shared or long-running database.
+- Use them for adapters at a seam to a service (e.g. the DynamoDB adapter).
   Everything above the seam is tested with a fake adapter in unit tests.
 
 ## E2E tests
