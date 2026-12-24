@@ -15,7 +15,7 @@
   "devDependencies": {
     "@stryker-mutator/core": "catalog:",
     "@stryker-mutator/vitest-runner": "catalog:",
-    "@tx-factory/config": "0.2.0-next.4",
+    "@tx-factory/config": "0.2.0-next.7",
     "@types/node": "catalog:",
     "eslint": "catalog:",
     "fast-check": "catalog:",
