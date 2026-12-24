@@ -4,6 +4,7 @@ import {
   DescribeTableCommand,
   DynamoDBClient,
   ResourceInUseException,
+  ResourceNotFoundException,
 } from "@aws-sdk/client-dynamodb";
 import {
   DynamoDBDocumentClient,
@@ -109,11 +110,18 @@ export const createOwnerTable = async (
     }
   }
   for (;;) {
-    const { Table } = await client.send(
-      new DescribeTableCommand({ TableName: options.tableName }),
-    );
-    if (Table?.TableStatus === "ACTIVE") {
-      return;
+    try {
+      const { Table } = await client.send(
+        new DescribeTableCommand({ TableName: options.tableName }),
+      );
+      if (Table?.TableStatus === "ACTIVE") {
+        return;
+      }
+    } catch (error) {
+      // A new table's metadata may not be readable yet.
+      if (!(error instanceof ResourceNotFoundException)) {
+        throw error;
+      }
     }
     await new Promise((resolve) => setTimeout(resolve, 100));
   }

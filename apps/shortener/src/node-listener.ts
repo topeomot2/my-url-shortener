@@ -3,6 +3,30 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { Readable } from "node:stream";
 import type { App } from "./app.ts";
 
+/** Opens the Node stream only when the first bytes are asked for. */
+function lazyBody(incoming: IncomingMessage): ReadableStream<Uint8Array> {
+  let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+  return new ReadableStream<Uint8Array>(
+    {
+      async pull(controller) {
+        reader ??= (
+          Readable.toWeb(incoming) as ReadableStream<Uint8Array>
+        ).getReader();
+        const chunk = await reader.read();
+        if (chunk.done) {
+          controller.close();
+        } else {
+          controller.enqueue(chunk.value);
+        }
+      },
+      async cancel(reason) {
+        await reader?.cancel(reason);
+      },
+    },
+    { highWaterMark: 0 },
+  );
+}
+
 export function nodeListener(
   app: App,
 ): (incoming: IncomingMessage, outgoing: ServerResponse) => void {
@@ -25,7 +49,7 @@ export function nodeListener(
               ? {}
               : {
                   // A stream: the app reads it only once the request is allowed.
-                  body: Readable.toWeb(incoming) as ReadableStream<Uint8Array>,
+                  body: lazyBody(incoming),
                   duplex: "half",
                 }),
           },

@@ -141,7 +141,12 @@ describe("LOGIN-2: a login lasts seven days from log in", () => {
     expect(expired.status).toBe(200);
     expect(expired.headers.get("content-type")).toContain("text/html");
     expect(expired.headers.get("cache-control")).toBe("no-store");
-    expect(await showsLoginPage(expired)).toBe(true);
+    const html = await expired.text();
+    expect(html).toContain("<form");
+    expect(html).toMatch(/<label>\s*Email[^]*?<input[^>]*name="email"/);
+    expect(html).toMatch(/<label>\s*Password[^]*?<input[^>]*name="password"/);
+    expect(html).toMatch(/<button[^>]*type="submit"/);
+    expect(html).not.toContain("Your links");
   });
 
   it("LOGIN-2: using the page does not extend the login", async () => {
