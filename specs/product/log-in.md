@@ -1,6 +1,7 @@
 ---
 id: OWNER
-status: draft
+status: approved
+issue: 27
 contracts: [OwnerEmail, LogIn, ApiError]
 ---
 

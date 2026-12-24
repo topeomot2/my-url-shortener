@@ -1,6 +1,7 @@
 ---
 id: LOGIN
-status: draft
+status: approved
+issue: 27
 contracts: [OwnerEmail, LogIn, ApiError, OwnerRecord, SessionRecord]
 ---
 
