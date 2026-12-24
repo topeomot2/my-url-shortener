@@ -1,3 +1,6 @@
+import { createServer, request as httpRequest } from "node:http";
+import type { AddressInfo } from "node:net";
+import { nodeListener } from "./node-listener.ts";
 import { ApiError } from "@repo/contracts";
 import { describe, expect, it, vi } from "vitest";
 import { createApp } from "./app.ts";
@@ -276,6 +279,69 @@ describe("LOGIN-7: refuses a login from another site", () => {
     expect(ApiError.parse(await response.json()).code).toBe("invalid_input");
     expect(response.headers.getSetCookie()).toStrictEqual([]);
     expect(putSession).not.toHaveBeenCalled();
+  });
+
+  it("LOGIN-7: does not read the body of a refused login", async () => {
+    const app = createApp({
+      store: createMemoryOwnerStore(ownerA),
+      now: () => t0,
+    });
+    let pulled = false;
+    const body = new ReadableStream<Uint8Array>(
+      {
+        pull() {
+          pulled = true;
+        },
+      },
+      { highWaterMark: 0 },
+    );
+
+    const response = await app(
+      new Request("http://localhost/_/api/login", {
+        method: "POST",
+        headers: { "sec-fetch-site": "cross-site" },
+        body,
+        duplex: "half",
+      }),
+    );
+
+    expect(response.status).toBe(403);
+    expect(pulled).toBe(false);
+  });
+
+  it("LOGIN-7: answers over HTTP while the body is still pending", async () => {
+    const app = createApp({
+      store: createMemoryOwnerStore(ownerA),
+      now: () => t0,
+    });
+    const server = createServer(nodeListener(app));
+    await new Promise<void>((resolve) => server.listen(0, resolve));
+    const { port } = server.address() as AddressInfo;
+    try {
+      const status = await new Promise<number>((resolve, reject) => {
+        const request = httpRequest(
+          {
+            port,
+            method: "POST",
+            path: "/_/api/login",
+            headers: {
+              "sec-fetch-site": "cross-site",
+              "content-length": "100",
+            },
+          },
+          (res) => {
+            res.resume();
+            resolve(res.statusCode ?? 0);
+          },
+        );
+        request.on("error", reject);
+        request.write("{"); // the rest never arrives
+      });
+      expect(status).toBe(403);
+    } finally {
+      server.closeAllConnections();
+      server.close();
+    }
   });
 });
 
