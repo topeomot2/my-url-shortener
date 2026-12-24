@@ -5,6 +5,13 @@
   },
   "apps": [
     {
+      "name": "cli",
+      "path": "apps/cli",
+      "kind": "cli",
+      "language": "typescript",
+      "services": []
+    },
+    {
       "name": "shortener",
       "path": "apps/shortener",
       "kind": "backend",

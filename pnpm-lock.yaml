@@ -242,6 +242,37 @@ importers:
         specifier: 'catalog:'
         version: 2.11.13
 
+  apps/cli:
+    dependencies:
+      '@repo/contracts':
+        specifier: workspace:*
+        version: link:../../packages/contracts
+    devDependencies:
+      '@stryker-mutator/core':
+        specifier: 'catalog:'
+        version: 10.1.1(@types/node@26.6.11)(typescript@6.0.3)
+      '@stryker-mutator/vitest-runner':
+        specifier: 'catalog:'
+        version: 10.1.1(@stryker-mutator/core@10.1.1(@types/node@26.6.11)(typescript@6.0.3))(vitest@5.1.2(@types/node@26.6.11)(vite@8.4.5(@types/node@26.6.11)(yaml@2.9.1)))
+      '@tx-factory/config':
+        specifier: 0.2.0-next.4
+        version: 0.2.0-next.4(@typescript-eslint/eslint-plugin@8.74.0(@typescript-eslint/parser@8.74.0(eslint@10.15.0)(typescript@6.0.3))(eslint@10.15.0)(typescript@6.0.3))(eslint@10.15.0)(typescript@6.0.3)(vitest@5.1.2(@types/node@26.6.11)(vite@8.4.5(@types/node@26.6.11)(yaml@2.9.1)))
+      '@types/node':
+        specifier: 'catalog:'
+        version: 26.6.11
+      eslint:
+        specifier: 'catalog:'
+        version: 10.15.0
+      fast-check:
+        specifier: 'catalog:'
+        version: 4.11.0
+      typescript:
+        specifier: 'catalog:'
+        version: 6.0.3
+      vitest:
+        specifier: 'catalog:'
+        version: 5.1.2(@types/node@26.6.11)(vite@8.4.5(@types/node@26.6.11)(yaml@2.9.1))
+
   apps/shortener:
     dependencies:
       '@repo/contracts':
