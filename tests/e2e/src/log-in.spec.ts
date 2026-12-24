@@ -96,3 +96,23 @@ test("OWNER-2: refuses a wrong email or password", async ({
   await putOwner(ownerB);
   await attempt("owner@example.com", passwordA);
 });
+
+test("OWNER-2: a second try on the same form still logs in", async ({
+  page,
+}) => {
+  await putOwner(ownerA);
+  await page.goto("/_/");
+  await page.getByLabel("Email").fill("owner@example.com");
+  await page.getByLabel("Password").fill("wrong-password");
+  const first = page.waitForResponse("**/_/api/login");
+  await page.getByRole("button", { name: "Log in" }).click();
+  expect((await first).status()).toBe(401);
+  await expect(page.getByRole("alert")).toHaveText("wrong email or password");
+
+  await page.getByLabel("Password").fill(passwordA);
+  const second = page.waitForResponse("**/_/api/login");
+  await page.getByRole("button", { name: "Log in" }).click();
+
+  expect((await second).status()).toBe(204);
+  await expect(page.getByRole("heading", { name: "Your links" })).toBeVisible();
+});

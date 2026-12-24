@@ -1,6 +1,7 @@
 // Runs the shortener on this computer, for development and E2E tests. In AWS
 // the same code runs as a Lambda function instead.
-import { createServer, type IncomingMessage } from "node:http";
+import { createServer } from "node:http";
+import { Readable } from "node:stream";
 import { createApp } from "./app.ts";
 import { createDynamoOwnerStore, createOwnerTable } from "./owner-store.ts";
 
@@ -9,14 +10,6 @@ const table = {
   endpoint: process.env["DYNAMODB_ENDPOINT"] ?? "http://localhost:8000",
   tableName: process.env["TABLE_NAME"] ?? "my-url-shortener",
 };
-
-async function readBody(request: IncomingMessage): Promise<Buffer> {
-  const chunks: Buffer[] = [];
-  for await (const chunk of request) {
-    chunks.push(chunk as Buffer);
-  }
-  return Buffer.concat(chunks);
-}
 
 await createOwnerTable(table);
 const app = createApp({
@@ -41,7 +34,11 @@ const server = createServer((incoming, outgoing) => {
           headers,
           ...(method === "GET" || method === "HEAD"
             ? {}
-            : { body: new Uint8Array(await readBody(incoming)) }),
+            : {
+                // A stream: the app reads it only once the request is allowed.
+                body: Readable.toWeb(incoming) as ReadableStream<Uint8Array>,
+                duplex: "half",
+              }),
         },
       );
       const response = await app(request);

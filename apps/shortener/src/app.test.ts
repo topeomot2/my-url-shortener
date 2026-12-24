@@ -336,12 +336,10 @@ describe("LOGIN-8: fails safely when the store fails", () => {
     expect(await response.text()).toBe("Try again in a moment");
     expect(response.headers.getSetCookie()).toStrictEqual([]);
     expect(log).toHaveBeenCalledOnce();
-    const logged = log.mock.calls
-      .flat()
-      .map((part) => (typeof part === "string" ? part : JSON.stringify(part)))
-      .join(" ");
-    expect(logged).toContain(method);
-    expect(logged).toContain("StoreDown");
+    expect(log.mock.calls).toStrictEqual([
+      ["store failed", { operation: method, error: "StoreDown" }],
+    ]);
+    const logged = JSON.stringify(log.mock.calls);
     for (const secret of [
       "SECRET-MARKER",
       "owner@example.com",
