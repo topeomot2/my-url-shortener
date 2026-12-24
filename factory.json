@@ -1,0 +1,135 @@
+{
+  "approvers": ["topeomot2"],
+  "agents": {
+    "builder": "topeomot2-my-url-shortener-builder[bot]"
+  },
+  "apps": [],
+  "services": [],
+  "locked": {
+    "planner": [
+      "tests/e2e/*",
+      "tests/e2e/scripts/**",
+      "AGENTS.md",
+      "docs/**",
+      ".agents/**",
+      ".github/**",
+      "factory.json",
+      "LICENSE",
+      "package.json",
+      "pnpm-workspace.yaml",
+      "turbo.json",
+      "lefthook.yml",
+      ".claude/**",
+      "**/tsconfig.json",
+      "**/eslint.config.js",
+      "**/vitest*.config.ts",
+      "**/stryker.config.js",
+      "**/playwright.config.ts"
+    ],
+    "implementer": ["specs/**", "packages/contracts/**"]
+  },
+  "ownerReview": {
+    "rules": [
+      {
+        "name": "database",
+        "paths": ["apps/*/migrations/**", "**/*.sql"],
+        "patterns": [
+          "\\b(create|alter|drop)\\s+(table|index|schema|type|extension)\\b",
+          "\\badd\\s+column\\b"
+        ]
+      },
+      {
+        "name": "auth",
+        "paths": [],
+        "patterns": [
+          "\\b(bcrypt|scrypt|argon2|jwt|httpOnly|sameSite)\\b",
+          "set-cookie"
+        ]
+      },
+      {
+        "name": "secrets",
+        "paths": ["**/.env", "**/.env.*", "**/*.pem", "**/*.key"],
+        "patterns": [
+          "-----BEGIN [A-Z ]*PRIVATE KEY-----",
+          "\\bsk-[A-Za-z0-9_-]{20,}",
+          "\\bgh[pousr]_[A-Za-z0-9]{30,}",
+          "\\bAKIA[0-9A-Z]{16}\\b",
+          "\\bxox[abprs]-[A-Za-z0-9-]{10,}"
+        ]
+      },
+      {
+        "name": "dependencies",
+        "paths": [
+          "**/package.json",
+          "pnpm-lock.yaml",
+          "pnpm-workspace.yaml",
+          ".nvmrc"
+        ],
+        "patterns": []
+      },
+      {
+        "name": "infra",
+        "paths": [
+          ".github/**",
+          ".claude/**",
+          "compose.yaml",
+          "**/Dockerfile",
+          "factory.json",
+          "lefthook.yml",
+          "turbo.json"
+        ],
+        "patterns": []
+      },
+      {
+        "name": "rules",
+        "paths": [
+          "AGENTS.md",
+          "docs/**",
+          ".agents/**",
+          "LICENSE",
+          "**/tsconfig.json",
+          "**/eslint.config.js",
+          "**/vitest*.config.ts",
+          "**/stryker.config.js",
+          "**/playwright.config.ts"
+        ],
+        "patterns": []
+      },
+      {
+        "name": "data",
+        "paths": ["**/seeds/**", "**/backfills/**"],
+        "patterns": [
+          "\\bdelete\\s+from\\b",
+          "\\btruncate\\s+table\\b",
+          "\\bdrop\\s+(table|column|schema)\\b"
+        ]
+      }
+    ],
+    "size": {
+      "files": 40,
+      "lines": 1500
+    }
+  },
+  "mutation": {
+    "floor": 70
+  },
+  "review": {
+    "minBlockerConfidence": 0.8
+  },
+  "hooks": {
+    "doneTries": 3
+  },
+  "orchestrator": {
+    "autonomy": "review",
+    "maxHeavy": 1,
+    "models": {
+      "planner": "claude-opus-5-5",
+      "critic": "gpt-6.2-sol",
+      "implementer": "claude-sonnet-5-5",
+      "reviewer": "gpt-6.2-sol"
+    }
+  },
+  "digest": {
+    "days": 7
+  }
+}
