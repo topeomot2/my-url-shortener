@@ -38,19 +38,33 @@ make links, log out or reset passwords.
 The login page sends the body with JavaScript, with the header
 `x-amz-content-sha256` set to the lowercase hex SHA-256 of the exact body
 bytes, and shows an `ApiError`'s `message` in an element with
-`role="alert"`. After a 204 it opens `/_/`.
+`role="alert"` (`Try again in a moment` for an answer that is not an
+`ApiError`). After a 204 it opens `/_/`.
 
 The login cookie is `session=<value>; HttpOnly; Secure; SameSite=Strict;
 Path=/_/; Max-Age=604800`, with no `Domain`. The value is at least 32
 random bytes, base64url-encoded.
 
+`GET /_/` (both pages) and every answer of `POST /_/api/login` carry
+`Cache-Control: no-store`.
+
+`POST /_/api/login` is accepted only with the header
+`Sec-Fetch-Site: same-origin`, which browsers send on the login page's own
+requests. The 204 and its cookie come only after the login is stored.
+
 ### Error modes
 
-| Situation                                                       | Result                                                                        |
-| --------------------------------------------------------------- | ----------------------------------------------------------------------------- |
-| Body not JSON, or not a valid `LogIn`                           | 400, `{ code: "invalid_input", message: <any> }`, no cookie                   |
-| Wrong email, wrong password, both, or no owner in the table yet | 401, `{ code: "wrong_login", message: "wrong email or password" }`, no cookie |
-| Login cookie missing, unknown or expired on `GET /_/`           | the login page                                                                |
+| Situation                                                       | Result                                                                           |
+| --------------------------------------------------------------- | -------------------------------------------------------------------------------- |
+| Body not JSON, or not a valid `LogIn`                           | 400, `{ code: "invalid_input", message: <any> }`, no cookie                      |
+| Wrong email, wrong password, both, or no owner in the table yet | 401, `{ code: "wrong_login", message: "wrong email or password" }`, no cookie    |
+| Login cookie missing, unknown or expired on `GET /_/`           | the login page                                                                   |
+| `Sec-Fetch-Site` missing or not `same-origin` on the login      | 403, `{ code: "invalid_input", message: <any> }`, no cookie, no login stored     |
+| The store rejects (`getOwner`, `putSession` or `getSession`)    | 503, `text/plain`, body `Try again in a moment`, no cookie, never the links page |
+
+On a store failure the app logs one line with `console.error`: the
+operation's name and the error's `name`, nothing else (no body, email,
+password, cookie, token hash or error message).
 
 ### The table
 
@@ -74,6 +88,10 @@ extend it.
 - `apps/shortener/src/local.ts` reads `PORT`, `TABLE_NAME` and
   `DYNAMODB_ENDPOINT` (default `http://localhost:8000`), and creates the
   table before it listens.
+- With an `endpoint` set, the store and `createOwnerTable` use region
+  `us-east-1` and the credentials `local`/`local`, whatever the
+  environment holds; without one they use the AWS defaults.
+- Owner and login reads are strongly consistent (`ConsistentRead: true`).
 
 ### Fixtures
 
@@ -88,51 +106,84 @@ The examples use these owners and `t0 = 1_800_000_000_000`.
 
 ### LOGIN-1: Logs the owner in with a login cookie
 
-- **Input:** owner A stored, `now = t0`. `POST /_/api/login` with
+- **Input:** owner A stored, `now = t0`. `POST /_/api/login` (with
+  `Sec-Fetch-Site: same-origin`, as every accepted login below) with
   `{"email":"  Owner@Example.COM ","password":"Tr0ub4dor&3-correct-horse"}`,
   then `GET /_/` with the cookie it set. Again with owner B and its password.
   Two logins in a row.
 - **Expected:** 204 and one `Set-Cookie` with exactly the attributes above;
   `getSession(sha256hex(value))` gives `{ tokenHash: sha256hex(value),
 expiresAt: t0 + 604_800_000 }`; `GET /_/` shows the links page. Two
-  logins give two different values, and both show the links page.
+  logins give two different values, and both show the links page. The 204
+  and the links page carry `Cache-Control: no-store`.
 
 ### LOGIN-2: A login lasts seven days from log in
 
 - **Input:** the cookie from a login at `t0`; `GET /_/` at several times;
   `GET /_/` with no cookie, an unknown value, or the stored `tokenHash` as
-  the value.
+  the value. In one app, cookie 1 from a login at `t0` and cookie 2 from a
+  login at `t0 + 86_400_000`.
 - **Expected:** at `t0 + 604_799_999` the links page; at
   `t0 + 604_800_000` the login page, also after a `GET /_/` at
   `t0 + 518_400_000`; no cookie, an unknown value or the hash: the login
-  page.
+  page, with `Cache-Control: no-store`. At `t0 + 604_800_000` cookie 1
+  gives the login page and cookie 2 the links page; cookie 2 gives the
+  links page at `t0 + 691_199_999` and the login page at
+  `t0 + 691_200_000`.
 
 ### LOGIN-3: Refuses every wrong login the same way
 
 - **Input:** owner A stored: `someone@example.com` with A's password; A's
   email with `TR0UB4DOR&3-CORRECT-HORSE`, with `Tr0ub4dor&3-correct-horse `
-  (a trailing space), and with 256 `x`; both wrong. Owner B stored: A's
+  (a trailing space), with 256 `x`, and with 128 `😀` (256 UTF-16 code
+  units, 512 UTF-8 bytes); both wrong. Owner B stored: A's
   password. No owner stored: A's email and password.
 - **Expected:** each answers 401, body `{ code: "wrong_login", message:
-"wrong email or password" }` byte for byte, and no `Set-Cookie`.
+"wrong email or password" }` byte for byte, `Cache-Control: no-store`, and
+  no `Set-Cookie`.
 
 ### LOGIN-4: Refuses a malformed login
 
 - **Input:** `POST /_/api/login` with `not json`, `{}`,
   `{"email":"owner@example.com"}`, `{"email":"owner","password":"x"}`, an
-  empty password, a password of 257 characters.
+  empty password, a password of 257 `x`, a password of 128 `😀` and one
+  `x` (257 UTF-16 code units).
 - **Expected:** 400, an `ApiError` with `code: "invalid_input"`, and no
   `Set-Cookie`.
 
 ### LOGIN-5: Keeps the owner and logins in DynamoDB
 
-- **Input:** a table made by `createOwnerTable` (called twice); the owner
+- **Input:** no `AWS_*` variables in the environment. A table made by
+  `createOwnerTable` (called twice); the owner
   item put with `email: "Owner@Example.com"` and A's salt and hash; two
   logins put with `putSession`.
 - **Expected:** before the owner is put, `getOwner()` gives `undefined`;
   after, owner A with the email lowercased, also after both `putSession`
   calls; `getSession` gives each login back by its `tokenHash`, and
-  `undefined` for any other hash.
+  `undefined` for any other hash. Read straight from DynamoDB, the
+  partition `pk = "owner"` holds exactly three items: the owner at
+  `sk = "owner"` and each login at `sk = "session#<tokenHash>"` with its
+  `tokenHash` and `expiresAt`.
+
+### LOGIN-7: Refuses a login from another site
+
+- **Input:** owner A stored; A's email and password with
+  `Sec-Fetch-Site` set to `cross-site`, `same-site`, `none`, or missing.
+- **Expected:** each answers 403, an `ApiError` with
+  `code: "invalid_input"`, no `Set-Cookie`, and no login stored.
+
+### LOGIN-8: Fails safely when the store fails
+
+- **Input:** a store whose one method rejects with an error named
+  `StoreDown` and a message holding the marker `SECRET-MARKER`:
+  `getOwner` on a login with A's details and on one with
+  `someone@example.com`; `putSession` on a login with A's details;
+  `getSession` on `GET /_/` with a cookie.
+- **Expected:** each answers 503, `text/plain`, body
+  `Try again in a moment`, no `Set-Cookie`, never "Your links"; the two
+  `getOwner` answers are identical. `console.error` was called once per
+  request, with text holding the operation's name and `StoreDown`, and
+  none of the marker, the email, the password or the cookie value.
 
 ## Invariants
 
@@ -146,11 +197,12 @@ a login with A's email answers 401 `wrong_login` and sets no cookie.
 
 See `specs/product/log-in.md`. Also:
 
-- `POST /_/api/login` with a `Sec-Fetch-Site` header other than
-  `same-origin` is answered 403 with an `ApiError` of code `invalid_input`
-  and no cookie, before the body is read: browsers set this header, so only
-  review sees that the check is the right one. (Behind CloudFront the
-  `Host` differs from the page's, so `Origin` is not compared with it.)
+- The `Sec-Fetch-Site` check (LOGIN-7) runs before the body is read.
+  Behind CloudFront the `Host` differs from the page's, so `Origin` is not
+  compared with it; the CloudFront setup must forward `Sec-Fetch-Site`.
+- Reads are strongly consistent, so a login works on the very next request
+  and a replaced password stops working at once: DynamoDB's local version
+  is always consistent, so only review sees it.
 - The password check runs the hash and a constant-time compare even when
   the email is wrong or no owner is stored: timing tests are unreliable.
 - Pages under `/_/` carry `Content-Security-Policy: default-src 'none';

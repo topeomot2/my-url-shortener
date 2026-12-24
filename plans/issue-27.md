@@ -2,7 +2,7 @@
 
 **Issue:** #27 **Goal:** The owner logs in at `/_/` with their email (any case) and generated password, and stays logged in on that browser for seven days; any wrong login shows "wrong email or password".
 **Architecture:** The shortener gets one web-standard handler, `createApp({ store, now })`, `(Request) => Promise<Response>`, which `local.ts` adapts to `node:http` (a Lambda entry later adapts the same handler). The owner and their logins live in one DynamoDB table behind the `OwnerStore` interface, with a DynamoDB adapter and an in-memory fake. The login page is server-rendered HTML plus a same-origin script that sends the JSON body with its SHA-256 in `x-amz-content-sha256`.
-**Specs:** `specs/product/log-in.md` (OWNER-1, OWNER-2, new), `specs/modules/owner-login.md` (LOGIN-1 to LOGIN-6, new)
+**Specs:** `specs/product/log-in.md` (OWNER-1, OWNER-2, new), `specs/modules/owner-login.md` (LOGIN-1 to LOGIN-8, new)
 
 ## Global constraints
 
@@ -13,7 +13,11 @@
 - `passwordHash = lowercase hex SHA-256(UTF-8(passwordSalt + password))`; `tokenHash = lowercase hex SHA-256(cookie value)`. Fast hash, constant-time compare (`node:crypto` `timingSafeEqual`).
 - Table: keys `pk`/`sk` (strings); owner item `pk=owner, sk=owner`; login item `pk=owner, sk=session#<tokenHash>`. Name from `TABLE_NAME`, default `my-url-shortener`.
 - Tests never touch a real AWS account: integration tests use `startDynamoDb()`, E2E the DynamoDB of `pnpm test:e2e`. `local.ts` defaults `DYNAMODB_ENDPOINT` to `http://localhost:8000`.
-- Size: about 650 changed lines with tests, above the issue's ~500 (see Ruling 9).
+- `GET /_/` (both pages) and every `POST /_/api/login` answer carry `Cache-Control: no-store`.
+- `POST /_/api/login` needs `Sec-Fetch-Site: same-origin`; otherwise 403 `invalid_input`. Every accepted login in unit tests sends it.
+- A store rejection → 503 `text/plain` `Try again in a moment`, no cookie; `console.error` gets only the operation name and the error's `name`.
+- With an explicit `endpoint`, the DynamoDB client uses region `us-east-1` and credentials `local`/`local`; reads use `ConsistentRead: true`.
+- Size: about 800 changed lines with tests, above the issue's ~500 (see Ruling 9).
 
 ## Requirements
 
@@ -32,16 +36,17 @@ Kills: after the 204 the page stays on the login form.
 
 ### OWNER-2: Refuses a wrong email or password (product)
 
-Owner A put in the table. Each case enters a wrong login on `/_/` and clicks "Log in": `someone@example.com` with A's password; A's email with `wrong-password`; both wrong. Then owner B is put in place of A, and A's email with A's (now old) password is entered. Every case: the `role="alert"` element's text is exactly `wrong email or password`, the page still shows the login form and no "Your links", the context holds no cookie, and reloading `/_/` still shows the login form.
+Owner A put in the table. Each case loads `/_/` afresh, checks that no `role="alert"` element shows text yet, starts waiting for the `POST /_/api/login` response before clicking, enters a wrong login and clicks "Log in", and waits for that response (401): `someone@example.com` with A's password; A's email with `wrong-password`; both wrong. Then, with the same running app, owner B is put in place of A, and A's email with A's (now old) password is entered the same way. Every case: after that response, the `role="alert"` element's text is exactly `wrong email or password`, the page still shows the login form and no "Your links", the context holds no cookie, and reloading `/_/` still shows the login form.
 
 Kills: an unknown email answers a different message ("no such owner") than a wrong password.
 Kills: the cookie is set before the password is checked, or on any answer.
 Kills: the owner is read once at start-up and cached, so the old password still works after the record is replaced.
 Kills: the page shows the raw JSON or a generic error instead of the `message`.
+Kills: the page shows the first rejection and drops later submissions (each case starts on a fresh page with an empty alert and waits for its own POST).
 
 ### LOGIN-1: Logs the owner in with a login cookie (module)
 
-`createApp` with the in-memory store holding owner A, `now = t0`. `POST http://localhost/_/api/login` with `{"email":"  Owner@Example.COM ","password":"Tr0ub4dor&3-correct-horse"}` → 204, exactly one `Set-Cookie`, whose attributes are exactly `HttpOnly`, `Secure`, `SameSite=Strict`, `Path=/_/`, `Max-Age=604800` (no `Domain`), and whose value decodes from base64url to ≥ 32 bytes. `store.getSession(sha256hex(value))` → `{ tokenHash: sha256hex(value), expiresAt: t0 + 604_800_000 }`. `GET /_/` with `Cookie: session=<value>` → 200, `text/html`, contains "Your links". With owner B stored and B's password → 204 too. Two logins in a row give two different values, and `GET /_/` with either shows "Your links".
+`createApp` with the in-memory store holding owner A, `now = t0`. `POST http://localhost/_/api/login` with `Sec-Fetch-Site: same-origin` (as every accepted login in the unit tests) and `{"email":"  Owner@Example.COM ","password":"Tr0ub4dor&3-correct-horse"}` → 204, exactly one `Set-Cookie`, whose attributes are exactly `HttpOnly`, `Secure`, `SameSite=Strict`, `Path=/_/`, `Max-Age=604800` (no `Domain`), and whose value decodes from base64url to ≥ 32 bytes. `store.getSession(sha256hex(value))` → `{ tokenHash: sha256hex(value), expiresAt: t0 + 604_800_000 }`. `GET /_/` with `Cookie: session=<value>` → 200, `text/html`, contains "Your links". With owner B stored and B's password → 204 too. Two logins in a row give two different values, and `GET /_/` with either shows "Your links". The 204 and the links page both carry `Cache-Control: no-store`.
 
 Kills: the email is trimmed or lowercased on one path only (not trimmed, so `"  Owner@Example.COM "` is refused).
 Kills: the raw cookie value is stored as `tokenHash`, or the lookup uses the raw value.
@@ -49,21 +54,26 @@ Kills: `expiresAt` is set in seconds, or from a constant other than seven days.
 Kills: the salt is ignored or appended after the password (owner B's or A's vector fails).
 Kills: a new login overwrites the previous one (single session key), logging out the other browser.
 Kills: a `Domain` attribute is added, or `SameSite=Lax`.
+Kills: `Cache-Control: no-store` missing on the 204 or the links page (a cached links page outlives the login).
 
 ### LOGIN-2: A login lasts seven days from log in (module)
 
-Cookie from a login at `t0`. `GET /_/` at `t0 + 604_799_999` → "Your links"; at `t0 + 604_800_000` → the login page (a form with "Log in", no "Your links"). In a second app, a `GET /_/` at `t0 + 518_400_000` (six days) shows "Your links", and a later one at `t0 + 604_800_000` shows the login page. `GET /_/` with no cookie, with `session=unknown`, and with `session=<the stored tokenHash>` → the login page.
+Cookie from a login at `t0`. `GET /_/` at `t0 + 604_799_999` → "Your links"; at `t0 + 604_800_000` → the login page (a form with "Log in", no "Your links"). In a second app, a `GET /_/` at `t0 + 518_400_000` (six days) shows "Your links", and a later one at `t0 + 604_800_000` shows the login page. `GET /_/` with no cookie, with `session=unknown`, and with `session=<the stored tokenHash>` → the login page, with `Cache-Control: no-store`. In a third app: cookie 1 from a login at `t0`, cookie 2 from a login at `t0 + 86_400_000`. At `t0 + 604_800_000` cookie 1 → login page, cookie 2 → "Your links"; cookie 2 at `t0 + 691_199_999` → "Your links", at `t0 + 691_200_000` → login page.
 
 Kills: expiry checked with `<=` instead of `<` (edge at exactly seven days).
 Kills: the session's existence is checked but not `expiresAt`.
 Kills: using the page extends the login (sliding window).
 Kills: the cookie value is looked up without hashing, so the stolen `tokenHash` works as a cookie.
 Kills: any `session` cookie counts as logged in.
+Kills: the deadline is computed at the first login and reused for later ones (cookie 2 refused at `t0 + 604_800_000`).
+Kills: the expiry is kept per app, not per login (cookie 2 still accepted at `t0 + 691_200_000`).
+Kills: the login page lacks `Cache-Control: no-store`, so a cached form survives logging in.
 
 ### LOGIN-3: Refuses every wrong login the same way (module)
 
-Owner A stored: `someone@example.com` with A's password; A's email with `TR0UB4DOR&3-CORRECT-HORSE`; with `Tr0ub4dor&3-correct-horse ` (trailing space); with `"x".repeat(256)`; `someone@example.com` with `wrong`. Owner B stored: A's email and A's password. Empty store: A's email and A's password. Each → status 401, body text identical in every case and `ApiError.parse`s to `{ code: "wrong_login", message: "wrong email or password" }`, no `Set-Cookie`.
+Owner A stored: `someone@example.com` with A's password; A's email with `TR0UB4DOR&3-CORRECT-HORSE`; with `Tr0ub4dor&3-correct-horse ` (trailing space); with `"x".repeat(256)`; with `"😀".repeat(128)` (256 UTF-16 code units, 512 UTF-8 bytes); `someone@example.com` with `wrong`. Owner B stored: A's email and A's password. Empty store: A's email and A's password. Each → status 401, body text identical in every case and `ApiError.parse`s to `{ code: "wrong_login", message: "wrong email or password" }`, `Cache-Control: no-store`, no `Set-Cookie`.
 
+Kills: a 256-byte (UTF-8) limit applied before `LogIn`, so 128 `😀` answers 400.
 Kills: the password is lowercased or trimmed like the email.
 Kills: an empty store throws (500) instead of answering `wrong_login`.
 Kills: comparing hashes of different lengths throws (`timingSafeEqual` on unequal buffers) instead of refusing.
@@ -72,21 +82,24 @@ Kills: the hash is checked against a fixed or first-seen owner instead of the st
 
 ### LOGIN-4: Refuses a malformed login (module)
 
-`POST /_/api/login` with `not json`, `{}`, `{"email":"owner@example.com"}`, `{"email":"owner","password":"x"}`, `{"email":"owner@example.com","password":""}`, and a password of 257 `x` → 400, `ApiError.parse` gives `code: "invalid_input"`, no `Set-Cookie`.
+`POST /_/api/login` with `not json`, `{}`, `{"email":"owner@example.com"}`, `{"email":"owner","password":"x"}`, `{"email":"owner@example.com","password":""}`, a password of 257 `x`, and a password of 128 `😀` plus one `x` (257 UTF-16 code units) → 400, `ApiError.parse` gives `code: "invalid_input"`, no `Set-Cookie`.
 
 Kills: malformed JSON throws (500).
 Kills: the body is parsed without `LogIn`, so an empty or 257-character password reaches the hash and answers 401.
 Kills: a missing field answers `wrong_login` instead of `invalid_input`.
+Kills: the length is counted in code points (128 `😀` + `x` = 129) so the 257-unit password answers 401.
 
 ### LOGIN-5: Keeps the owner and logins in DynamoDB (integration)
 
-Against `startDynamoDb()`: `createOwnerTable` called twice resolves both times. `getOwner()` → `undefined`. Put the raw item `{ pk: "owner", sk: "owner", email: "Owner@Example.com", passwordSalt: A's salt, passwordHash: A's hash }` with the DynamoDB client, as the CLI will. `getOwner()` → `{ email: "owner@example.com", passwordSalt, passwordHash }` exactly (no `pk`/`sk`). `putSession` two logins with different `tokenHash`es; `getSession` returns each exactly; `getSession` of a third hash → `undefined`; `getOwner()` still returns owner A.
+Against `startDynamoDb()`, with `AWS_REGION`, `AWS_DEFAULT_REGION`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN` and `AWS_PROFILE` deleted from `process.env` before any client is made: `createOwnerTable` called twice resolves both times. `getOwner()` → `undefined`. Put the raw item `{ pk: "owner", sk: "owner", email: "Owner@Example.com", passwordSalt: A's salt, passwordHash: A's hash }` with the DynamoDB client, as the CLI will. `getOwner()` → `{ email: "owner@example.com", passwordSalt, passwordHash }` exactly (no `pk`/`sk`). `putSession` two logins with different `tokenHash`es; `getSession` returns each exactly; `getSession` of a third hash → `undefined`; `getOwner()` still returns owner A. A `QueryCommand` on `pk = "owner"` with the test's own client returns exactly three items: `{ pk: "owner", sk: "owner", ... }` and, for each login, `{ pk: "owner", sk: "session#<tokenHash>", tokenHash, expiresAt }`.
 
 Kills: `createOwnerTable` fails when the table exists (local restarts break).
 Kills: logins share one key, so the second overwrites the first.
 Kills: a login is written at `sk = owner`, overwriting the owner.
 Kills: `getOwner` returns the raw item (with `pk`/`sk`) or the email unlowercased.
 Kills: `getSession` returns the first login it finds for any hash.
+Kills: logins keyed in their own partition (`pk = <tokenHash>`) with reads using the same layout, so round trips pass but a reset cannot find them.
+Kills: the client gets only `endpoint`, so it fails with "Region is missing" or no credentials outside the E2E runner.
 
 ### LOGIN-6: No password but the owner's logs in (property)
 
@@ -96,13 +109,33 @@ Kills: a prefix or `startsWith` compare.
 Kills: comparing only the first N characters or bytes.
 Kills: a case-insensitive compare.
 
+### LOGIN-7: Refuses a login from another site (module)
+
+Owner A stored, A's email and password, `Sec-Fetch-Site` set to `cross-site`, `same-site`, `none`, or no such header → each 403, `ApiError.parse` gives `code: "invalid_input"`, no `Set-Cookie`, and the store holds no login afterwards (a spy on `putSession` was never called).
+
+Kills: only a present `cross-site` value is refused, so a missing header logs in.
+Kills: `same-site` accepted (a sibling subdomain's page).
+Kills: the check runs after the session is stored, so a 403 still leaves a login.
+Kills: `Origin` compared with `Host` instead, which accepts a missing header.
+
+### LOGIN-8: Fails safely when the store fails (module)
+
+A store (the memory fake with one method replaced) whose one method rejects with an `Error` whose `name` is `StoreDown` and whose message holds `SECRET-MARKER`, with `console.error` spied: `getOwner` rejecting, on a login with A's details and on one with `someone@example.com`; `putSession` rejecting, on a login with A's details; `getSession` rejecting, on `GET /_/` with `Cookie: session=abc`. Each → 503, `content-type` `text/plain`, body exactly `Try again in a moment`, no `Set-Cookie`, no "Your links"; the two `getOwner` answers have identical status and body. `console.error` was called once per request; its arguments joined as text hold the operation name (`getOwner`, `putSession`, `getSession`) and `StoreDown`, and none of `SECRET-MARKER`, `owner@example.com`, `someone@example.com`, A's password, or `abc`.
+
+Kills: `putSession` not awaited (fire and forget), so a failed write still answers 204 with a cookie.
+Kills: a `getSession` failure treated as logged in, or as a 500 that leaks the stack.
+Kills: a `getOwner` failure answered `wrong_login` for one email and 503 for the other.
+Kills: the handler rejects, so `local.ts` leaves the request hanging.
+Kills: the raw error (message holding `SECRET-MARKER`) or the request body is logged.
+
 ## Safeguards
 
 From the issue, in `specs/product/log-in.md`, plus three in `specs/modules/owner-login.md`:
 
 - Salted fast hash, constant-time compare: timing tests are unreliable.
 - Cookie `HttpOnly`, `Secure`, `SameSite=Strict`, host-only; only its hash stored; changes from another site's page refused: browsers enforce most of it. (Cookie attributes and hash-only storage are also pinned by OWNER-1 and LOGIN-1.)
-- `POST /_/api/login` with `Sec-Fetch-Site` other than `same-origin` → 403 `invalid_input`, no cookie, body not read. `Origin` is not compared with `Host` (CloudFront changes `Host`).
+- The `Sec-Fetch-Site` check (LOGIN-7) runs before the body is read. `Origin` is not compared with `Host` (CloudFront changes `Host`); the CloudFront setup must forward `Sec-Fetch-Site`.
+- Owner and login reads use `ConsistentRead: true`, so a login works on the next request and a replaced password stops at once: DynamoDB's local version is always consistent, so only review sees it. (OWNER-1's immediate navigation and OWNER-2's replaced owner run against the running app.)
 - The hash and compare run even when the email is wrong or no owner is stored (a fixed dummy salt and hash): timing tests are unreliable.
 - `/_/` pages carry `Content-Security-Policy: default-src 'none'; script-src 'self'; connect-src 'self'; style-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'`; the script is `GET /_/login.js`, not inline; nothing loads from other sites.
 
@@ -151,21 +184,21 @@ Both are re-exported from `packages/contracts/src/index.ts`, with contract tests
 
 ## File map
 
-| File                                                                | Responsibility                                                                      |
-| ------------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
-| `packages/contracts/src/{api-error,owner}.ts` (+ tests, `index.ts`) | the schemas above (landed)                                                          |
-| `specs/product/log-in.md`, `specs/modules/owner-login.md`           | the specs (landed)                                                                  |
-| `apps/shortener/src/owner-store.ts`                                 | `OwnerStore` interface, `createDynamoOwnerStore`, `createOwnerTable` (stubs landed) |
-| `apps/shortener/src/owner-store.integration.test.ts`                | LOGIN-5                                                                             |
-| `apps/shortener/src/testing/memory-owner-store.ts`                  | in-memory `OwnerStore` fake, parses with the contract schemas                       |
-| `apps/shortener/src/app.ts`                                         | `createApp`: routes, login, session check (stub landed)                             |
-| `apps/shortener/src/login-page.ts`                                  | the login page, links page and login script, as strings                             |
-| `apps/shortener/src/app.test.ts`                                    | LOGIN-1 to LOGIN-4                                                                  |
-| `apps/shortener/src/app.property.test.ts`                           | LOGIN-6                                                                             |
-| `apps/shortener/src/local.ts`                                       | adapts `node:http` to `createApp`, makes the table, wires `Date.now`                |
-| `apps/shortener/package.json`, `pnpm-lock.yaml`                     | add `@aws-sdk/client-dynamodb` and `@aws-sdk/lib-dynamodb` (`catalog:`)             |
-| `tests/e2e/src/support/owner.ts`                                    | `putOwner(owner: OwnerRecord): Promise<void>`: writes the owner item                |
-| `tests/e2e/src/log-in.spec.ts`                                      | OWNER-1, OWNER-2                                                                    |
+| File                                                                | Responsibility                                                                                             |
+| ------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| `packages/contracts/src/{api-error,owner}.ts` (+ tests, `index.ts`) | the schemas above (landed)                                                                                 |
+| `specs/product/log-in.md`, `specs/modules/owner-login.md`           | the specs (landed)                                                                                         |
+| `apps/shortener/src/owner-store.ts`                                 | `OwnerStore` interface, `createDynamoOwnerStore`, `createOwnerTable` (stubs landed)                        |
+| `apps/shortener/src/owner-store.integration.test.ts`                | LOGIN-5                                                                                                    |
+| `apps/shortener/src/testing/memory-owner-store.ts`                  | in-memory `OwnerStore` fake, parses with the contract schemas                                              |
+| `apps/shortener/src/app.ts`                                         | `createApp`: routes, login, session check (stub landed)                                                    |
+| `apps/shortener/src/login-page.ts`                                  | the login page, links page and login script, as strings                                                    |
+| `apps/shortener/src/app.test.ts`                                    | LOGIN-1 to LOGIN-4, LOGIN-7, LOGIN-8                                                                       |
+| `apps/shortener/src/app.property.test.ts`                           | LOGIN-6                                                                                                    |
+| `apps/shortener/src/local.ts`                                       | adapts `node:http` to `createApp` (500 `text/plain` if it ever rejects), makes the table, wires `Date.now` |
+| `apps/shortener/package.json`, `pnpm-lock.yaml`                     | add `@aws-sdk/client-dynamodb` and `@aws-sdk/lib-dynamodb` (`catalog:`)                                    |
+| `tests/e2e/src/support/owner.ts`                                    | `putOwner(owner: OwnerRecord): Promise<void>`: writes the owner item                                       |
+| `tests/e2e/src/log-in.spec.ts`                                      | OWNER-1, OWNER-2                                                                                           |
 
 ## Tasks
 
@@ -176,16 +209,16 @@ Both are re-exported from `packages/contracts/src/index.ts`, with contract tests
 - **Interfaces:** Produces `interface OwnerStore { getOwner(): Promise<OwnerRecord | undefined>; putSession(session: SessionRecord): Promise<void>; getSession(tokenHash: string): Promise<SessionRecord | undefined> }`, `createDynamoOwnerStore(options: OwnerTableOptions): OwnerStore`, `createOwnerTable(options: OwnerTableOptions): Promise<void>`, `interface OwnerTableOptions { endpoint: string | undefined; tableName: string }`.
 - **Proves:** LOGIN-5 as written above.
 - **Kills:** the LOGIN-5 lines.
-- **Approach:** `lib-dynamodb` `GetCommand`/`PutCommand`; items parsed with `OwnerRecord`/`SessionRecord` (so extra attributes drop out); `createOwnerTable` treats `ResourceInUseException` as done and waits until the table is active.
+- **Approach:** `lib-dynamodb` `GetCommand` with `ConsistentRead: true`/`PutCommand`; with an `endpoint`, `region: "us-east-1"` and `credentials: { accessKeyId: "local", secretAccessKey: "local" }`; items parsed with `OwnerRecord`/`SessionRecord` (so extra attributes drop out); `createOwnerTable` treats `ResourceInUseException` as done and waits until the table is active.
 
 ### Task 2: Log in end to end (tracer bullet)
 
 - **Files:** create `apps/shortener/src/testing/memory-owner-store.ts`, `apps/shortener/src/login-page.ts`, `tests/e2e/src/support/owner.ts`; modify `apps/shortener/src/app.ts`, `apps/shortener/src/local.ts`; test `tests/e2e/src/log-in.spec.ts`, `apps/shortener/src/app.test.ts`.
 - **Requirements:** OWNER-1 (write its E2E test first, red), LOGIN-1.
 - **Interfaces:** Consumes Task 1. Produces `createApp(options: AppOptions): App`, `interface AppOptions { store: OwnerStore; now: () => number }`, `type App = (request: Request) => Promise<Response>`; `createMemoryOwnerStore(owner?: OwnerRecord): OwnerStore`; `putOwner(owner: OwnerRecord): Promise<void>` (E2E support, writes `{ pk: "owner", sk: "owner", ...owner }` to `TABLE_NAME ?? "my-url-shortener"` at `DYNAMODB_ENDPOINT`).
-- **Proves:** OWNER-1 and LOGIN-1 as written above. `log-in.spec.ts` runs its tests in order in one worker (`test.describe.configure({ mode: "default" })`), and each test puts its own owner first.
+- **Proves:** OWNER-1 and LOGIN-1 as written above; unit-test logins send `Sec-Fetch-Site: same-origin` from the start. `log-in.spec.ts` runs its tests in order in one worker (`test.describe.configure({ mode: "default" })`), and each test puts its own owner first.
 - **Kills:** the OWNER-1 and LOGIN-1 lines.
-- **Approach:** token from `crypto.randomBytes(32).toString("base64url")`; `local.ts` calls `createOwnerTable` before `listen`, builds the `Request` from `http://${host}${url}`, and keeps the 404 for other routes.
+- **Approach:** token from `crypto.randomBytes(32).toString("base64url")`; `await store.putSession` before building the 204; `local.ts` calls `createOwnerTable` before `listen`, builds the `Request` from `http://${host}${url}`, and keeps the 404 for other routes.
 
 ### Task 3: Seven-day logins
 
@@ -198,11 +231,20 @@ Both are re-exported from `packages/contracts/src/index.ts`, with contract tests
 ### Task 4: Wrong and malformed logins
 
 - **Files:** modify `apps/shortener/src/app.ts`, `apps/shortener/src/login-page.ts`; test `apps/shortener/src/app.test.ts`, `apps/shortener/src/app.property.test.ts`, `tests/e2e/src/log-in.spec.ts`.
-- **Requirements:** OWNER-2, LOGIN-3, LOGIN-4, LOGIN-6.
+- **Requirements:** OWNER-2, LOGIN-3, LOGIN-4, LOGIN-6, LOGIN-7.
 - **Interfaces:** Consumes `createApp`, `createMemoryOwnerStore`, `putOwner`.
-- **Proves:** OWNER-2, LOGIN-3, LOGIN-4 and LOGIN-6 as written above. LOGIN-6 generators come from the spec's description (the four families), not from `LogIn`.
-- **Kills:** the OWNER-2, LOGIN-3, LOGIN-4 and LOGIN-6 lines.
+- **Proves:** OWNER-2, LOGIN-3, LOGIN-4, LOGIN-6 and LOGIN-7 as written above. LOGIN-6 generators come from the spec's description (the four families), not from `LogIn`.
+- **Kills:** the OWNER-2, LOGIN-3, LOGIN-4, LOGIN-6 and LOGIN-7 lines.
 - **Approach:** with no owner or a wrong email, compare against a fixed dummy salt and hash so both paths do the same work (safeguard).
+
+### Task 5: Store failures
+
+- **Files:** modify `apps/shortener/src/app.ts`, `apps/shortener/src/login-page.ts`, `apps/shortener/src/local.ts`; test `apps/shortener/src/app.test.ts`.
+- **Requirements:** LOGIN-8.
+- **Interfaces:** Consumes `createApp`, `createMemoryOwnerStore`.
+- **Proves:** LOGIN-8 as written above. The login script shows `Try again in a moment` in the alert for any answer that is not 204 and not an `ApiError` (review only; no E2E injects a store failure).
+- **Kills:** the LOGIN-8 lines.
+- **Approach:** one `try`/`catch` per store call that logs `console.error("store failed", { operation, error: error.name })` and returns the 503; no app-level timer (the SDK's own timeouts reject like any other failure).
 
 ## Review Focus
 
@@ -218,14 +260,28 @@ Both are re-exported from `packages/contracts/src/index.ts`, with contract tests
 2. `what` — "Their links" is the links page at `/_/` with the heading "Your links"; it lists none yet. — Making links is another issue. — If wrong, the heading text changes in one test.
 3. `what` — Seven days is fixed from log-in, not sliding; valid while `now < loginTime + 604_800_000`. — Narrower reading: less access. — If wrong, the owner logs in once more a week than they wanted.
 4. `what` — Logging in again on another browser keeps earlier logins. — "Stay logged in on that browser" is per browser; the table holds "the logins" (plural). — If wrong, one line in LOGIN-1 changes.
-5. `what` — Errors: wrong login 401 `wrong_login`; malformed body 400 `invalid_input`; cross-site 403 `invalid_input` (the contract has no other code). `not_logged_in` is unused until an API needs a login. — The issue fixes the codes, not statuses. — If wrong, statuses change in the tests.
-6. `how` — Added a module spec `specs/modules/owner-login.md` (LOGIN-1 to LOGIN-6) next to the issue's product spec. — The repo drives unit, property and integration tests from module specs; these requirements only sharpen OWNER-1 and OWNER-2 (the issue's Files lists only the product spec). — If wrong, the LOGIN requirements move into the product spec as extra tests under OWNER IDs.
+5. `what` — Errors: wrong login 401 `wrong_login`; malformed body 400 `invalid_input`; cross-site or missing `Sec-Fetch-Site` 403 `invalid_input` (the contract has no other code); store failure 503 `text/plain` `Try again in a moment`, not an `ApiError`, because the issue's contract has no server-error code. `not_logged_in` is unused until an API needs a login. — The issue fixes the codes, not statuses. — If wrong, statuses change in the tests.
+6. `how` — Added a module spec `specs/modules/owner-login.md` (LOGIN-1 to LOGIN-8) next to the issue's product spec. — The repo drives unit, property and integration tests from module specs; these requirements only sharpen OWNER-1 and OWNER-2 (the issue's Files lists only the product spec). — If wrong, the LOGIN requirements move into the product spec as extra tests under OWNER IDs.
 7. `how` — Added `OwnerRecord` and `SessionRecord` contracts and pinned the table layout and hash format in the spec, with two fixed test vectors. — E2E tests and the CLI write the owner item without importing app code, so the shape must be a contract. — If wrong, the CLI issue changes the layout before any real data exists.
 8. `how` — `createApp` is a fetch-style handler with `now` passed in; the token comes from real `crypto.randomBytes` because no test depends on its value. — Testable without HTTP, reusable from Lambda. — If wrong, the adapter in `local.ts` changes.
-9. `how` — About 650 changed lines with tests, over the issue's ~500: the store adapter, the handler, the page and its script, and four test files are each needed to log in end to end. — The issue asks to say so. — If wrong, Task 1 can ship as its own PR first.
+9. `how` — About 800 changed lines with tests, over the issue's ~500: the store adapter, the handler, the page and its script, and four test files are each needed to log in end to end. — The issue asks to say so. — If wrong, Task 1 can ship as its own PR first.
 10. `how` — `log-in.spec.ts` runs in order in one worker; other spec files must not write the owner item. — There is one owner and one table per E2E run. — If wrong, parallel tests overwrite each other's owner and flake.
 11. `how` — `local.ts` defaults `DYNAMODB_ENDPOINT` to `http://localhost:8000` and `TABLE_NAME` to `my-url-shortener`, and creates the table at start. — Local runs never reach real AWS; the CLI creates the real table later. — If wrong, only local defaults change.
-12. `how` — The cross-site check uses `Sec-Fetch-Site` only, not `Origin` against `Host`. — Behind CloudFront the function sees another `Host`. — If wrong, a browser without `Sec-Fetch-Site` still needs `SameSite=Strict` to be safe.
+12. `what` — The login needs `Sec-Fetch-Site: same-origin` present; a missing header is refused like `cross-site` (answers critic finding 3). — The issue says changes from another site's page are refused, and a login makes a new session without any cookie, so `SameSite` cannot refuse it; the narrower reading accepts fewer requests. `Origin` is not compared with `Host` because CloudFront changes `Host`. — If wrong, a browser that never sends `Sec-Fetch-Site` cannot log in, and the Lambda issue must make CloudFront forward the header.
 13. `how` — Chromium treats `http://localhost` as secure, so the `Secure` cookie works in E2E over plain HTTP. — Playwright's `baseURL` is `http://localhost:3100` and its config is locked. — If wrong, the implementer raises a change request.
+14. `what` — Store failures and timeouts answer 503 and are logged with only the operation and the error's `name`; there is no app-level timeout (answers critic findings 4 and 5). — The issue's safeguards keep passwords and cookies out of storage, so out of logs too; Lambda and the SDK bound the time. — If wrong, a later issue adds a timer.
+15. `how` — `Cache-Control: no-store` on `GET /_/` and every login answer (answers critic finding 10). — The same URL serves two pages by cookie. — If wrong, a few headers too many.
+16. `how` — Explicit endpoint means fixed region `us-east-1` and `local`/`local` credentials; reads strongly consistent (answers critic findings 1 and 2). — Integration CI sets no AWS variables. — If wrong, only client setup changes.
 
 ## Critic
+
+1. Eventually consistent reads — **fixed**: `ConsistentRead: true` in Task 1 and the module spec; a safeguard, since DynamoDB local is always consistent; OWNER-1 and OWNER-2 already check immediate navigation and a replaced owner in the running app.
+2. No region or credentials for the integration job — **fixed**: fixed region and dummy credentials whenever `endpoint` is set; LOGIN-5 deletes the `AWS_*` variables first, with a Kills line.
+3. Missing `Sec-Fetch-Site` falls back to SameSite — **fixed**: new LOGIN-7 refuses missing, `none`, `same-site` and `cross-site` with 403 and no stored login; unit-test logins send `same-origin`; Ruling 12 rewritten.
+4. Store errors and timeouts undefined — **fixed**: new LOGIN-8 / Task 5: 503 for each failing method, `putSession` awaited before the 204, identical answers for both emails; SDK timeouts are rejections (Ruling 14).
+5. Logging could leak credentials — **fixed**: LOGIN-8 pins `console.error` to the operation and error name, and checks the marker, emails, password and cookie are absent.
+6. OWNER-2 alert could be stale — **fixed**: each case loads `/_/` afresh, checks the alert is empty, waits for its own POST response; same running app across the owner replacement.
+7. LOGIN-5 never checks the table layout — **fixed**: a raw `QueryCommand` on `pk = "owner"` must return exactly the owner and both logins at their specified keys.
+8. LOGIN-2 checks one login time — **fixed**: two logins a day apart; each refused exactly at its own deadline.
+9. Byte-limit on passwords — **fixed**: 128 `😀` → 401 (LOGIN-3), 128 `😀` + `x` → 400 (LOGIN-4).
+10. Cache behaviour of `/_/` — **fixed**: `Cache-Control: no-store` pinned in LOGIN-1, LOGIN-2 and LOGIN-3.

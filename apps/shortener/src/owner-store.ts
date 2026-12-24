@@ -12,7 +12,10 @@ export interface OwnerStore {
 }
 
 export interface OwnerTableOptions {
-  /** DynamoDB's address; `undefined` means AWS itself. */
+  /**
+   * DynamoDB's address; `undefined` means AWS itself. When set, the client
+   * uses region `us-east-1` and the credentials `local`/`local`.
+   */
   endpoint: string | undefined;
   tableName: string;
 }
