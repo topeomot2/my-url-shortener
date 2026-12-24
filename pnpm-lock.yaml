@@ -284,6 +284,12 @@ importers:
 
   apps/shortener:
     dependencies:
+      '@aws-sdk/client-dynamodb':
+        specifier: 'catalog:'
+        version: 3.1196.0
+      '@aws-sdk/lib-dynamodb':
+        specifier: 'catalog:'
+        version: 3.1196.0
       '@repo/contracts':
         specifier: workspace:*
         version: link:../../packages/contracts

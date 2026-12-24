@@ -1,5 +1,16 @@
 // Where the owner and their logins live: one DynamoDB table (specs/modules/owner-login.md).
-import type { OwnerRecord, SessionRecord } from "@repo/contracts";
+import {
+  CreateTableCommand,
+  DescribeTableCommand,
+  DynamoDBClient,
+  ResourceInUseException,
+} from "@aws-sdk/client-dynamodb";
+import {
+  DynamoDBDocumentClient,
+  GetCommand,
+  PutCommand,
+} from "@aws-sdk/lib-dynamodb";
+import { OwnerRecord, SessionRecord } from "@repo/contracts";
 
 /** The owner and their logins, as the shortener reads and writes them. */
 export interface OwnerStore {
@@ -20,16 +31,90 @@ export interface OwnerTableOptions {
   tableName: string;
 }
 
+function createClient(options: OwnerTableOptions): DynamoDBClient {
+  if (options.endpoint === undefined) {
+    return new DynamoDBClient({});
+  }
+  return new DynamoDBClient({
+    endpoint: options.endpoint,
+    region: "us-east-1",
+    credentials: { accessKeyId: "local", secretAccessKey: "local" },
+  });
+}
+
 /** The store, on the DynamoDB table `options.tableName`. */
-export const createDynamoOwnerStore: (
+export const createDynamoOwnerStore = (
   options: OwnerTableOptions,
-) => OwnerStore = () => {
-  throw new Error("NotImplemented");
+): OwnerStore => {
+  const client = DynamoDBDocumentClient.from(createClient(options));
+  const read = async (sk: string): Promise<unknown> => {
+    const result = await client.send(
+      new GetCommand({
+        TableName: options.tableName,
+        Key: { pk: "owner", sk },
+        ConsistentRead: true,
+      }),
+    );
+    return result.Item;
+  };
+  return {
+    async getOwner() {
+      const item = await read("owner");
+      return item === undefined ? undefined : OwnerRecord.parse(item);
+    },
+    async putSession(session) {
+      const { tokenHash, expiresAt } = SessionRecord.parse(session);
+      await client.send(
+        new PutCommand({
+          TableName: options.tableName,
+          Item: {
+            pk: "owner",
+            sk: `session#${tokenHash}`,
+            tokenHash,
+            expiresAt,
+          },
+        }),
+      );
+    },
+    async getSession(tokenHash) {
+      const item = await read(`session#${tokenHash}`);
+      return item === undefined ? undefined : SessionRecord.parse(item);
+    },
+  };
 };
 
 /** Creates the table with keys `pk` and `sk`, unless it exists already. */
-export const createOwnerTable: (
+export const createOwnerTable = async (
   options: OwnerTableOptions,
-) => Promise<void> = () => {
-  throw new Error("NotImplemented");
+): Promise<void> => {
+  const client = createClient(options);
+  try {
+    await client.send(
+      new CreateTableCommand({
+        TableName: options.tableName,
+        BillingMode: "PAY_PER_REQUEST",
+        AttributeDefinitions: [
+          { AttributeName: "pk", AttributeType: "S" },
+          { AttributeName: "sk", AttributeType: "S" },
+        ],
+        KeySchema: [
+          { AttributeName: "pk", KeyType: "HASH" },
+          { AttributeName: "sk", KeyType: "RANGE" },
+        ],
+      }),
+    );
+  } catch (error) {
+    if (!(error instanceof ResourceInUseException)) {
+      throw error;
+    }
+  }
+  for (;;) {
+    const { Table } = await client.send(
+      new DescribeTableCommand({ TableName: options.tableName }),
+    );
+    if (Table?.TableStatus === "ACTIVE") {
+      return;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
 };

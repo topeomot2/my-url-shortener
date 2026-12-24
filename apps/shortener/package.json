@@ -12,6 +12,8 @@
     "test:mutation": "stryker run --allowEmpty"
   },
   "dependencies": {
+    "@aws-sdk/client-dynamodb": "catalog:",
+    "@aws-sdk/lib-dynamodb": "catalog:",
     "@repo/contracts": "workspace:*"
   },
   "devDependencies": {
