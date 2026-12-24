@@ -10,9 +10,16 @@
       "kind": "cli",
       "language": "typescript",
       "services": []
+    },
+    {
+      "name": "shortener",
+      "path": "apps/shortener",
+      "kind": "backend",
+      "language": "typescript",
+      "services": ["dynamodb"]
     }
   ],
-  "services": [],
+  "services": ["dynamodb"],
   "locked": {
     "planner": [
       "tests/e2e/*",
@@ -48,7 +55,10 @@
       },
       {
         "name": "auth",
-        "paths": [],
+        "paths": [
+          "apps/shortener/src/**/*{login,session,password,reset}*",
+          "apps/shortener/src/**/{login,session,password,reset}*/**"
+        ],
         "patterns": [
           "\\b(bcrypt|scrypt|argon2|jwt|httpOnly|sameSite)\\b",
           "set-cookie"
