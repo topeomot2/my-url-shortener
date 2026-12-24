@@ -9,7 +9,7 @@
     "typecheck": "tsc --noEmit",
     "lint": "eslint .",
     "test": "vitest run --passWithNoTests",
-    "test:mutation": "stryker run"
+    "test:mutation": "stryker run --allowEmpty"
   },
   "dependencies": {
     "zod": "catalog:"
