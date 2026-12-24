@@ -3,7 +3,15 @@
   "agents": {
     "builder": "topeomot2-my-url-shortener-builder[bot]"
   },
-  "apps": [],
+  "apps": [
+    {
+      "name": "cli",
+      "path": "apps/cli",
+      "kind": "cli",
+      "language": "typescript",
+      "services": []
+    }
+  ],
   "services": [],
   "locked": {
     "planner": [
