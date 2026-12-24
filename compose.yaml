@@ -1,0 +1,14 @@
+# The services the apps need, for local development and tests.
+services:
+  dynamodb:
+    image: amazon/dynamodb-local:3.3.2
+    # In memory: stopping it empties it.
+    command: -jar DynamoDBLocal.jar -inMemory -sharedDb
+    ports:
+      - "${DYNAMODB_PORTS:-8000:8000}"
+    healthcheck:
+      # It answers a plain request with an error status, which is enough.
+      test: ["CMD-SHELL", "curl -s -o /dev/null http://localhost:8000"]
+      interval: 1s
+      timeout: 3s
+      retries: 30
